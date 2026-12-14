@@ -196,11 +196,31 @@ open class ReerJSONDecoder {
     /// - throws: An error if any value throws an error during decoding.
     open func decode<T: Decodable>(_ type: T.Type, from data: Data, path: [String] = []) throws -> T {
         let options = optionsSnapshot()
-        var flag: yyjson_read_flag = YYJSON_READ_NUMBER_AS_RAW
+        var flag: yyjson_read_flag = YYJSON_READ_BIGNUM_AS_RAW
         if options.json5 {
             flag |= YYJSON_READ_JSON5
         }
-        let doc = yyReadDocument(from: data, flags: flag)
+        do {
+            return try decodeWithFlags(type, from: data, path: path, options: options, flags: flag, canReparseRaw: true)
+        } catch _DecoderFallbackError.needsRawNumbers {
+            var rawFlag: yyjson_read_flag = YYJSON_READ_NUMBER_AS_RAW
+            if options.json5 {
+                rawFlag |= YYJSON_READ_JSON5
+            }
+            return try decodeWithFlags(type, from: data, path: path, options: options, flags: rawFlag, canReparseRaw: false)
+        }
+    }
+
+    @inline(__always)
+    private func decodeWithFlags<T: Decodable>(
+        _ type: T.Type,
+        from data: Data,
+        path: [String],
+        options: Options,
+        flags: yyjson_read_flag,
+        canReparseRaw: Bool
+    ) throws -> T {
+        let doc = yyReadDocument(from: data, flags: flags)
         guard let doc else {
             return try decodeWithFoundationDecoder(type, from: data, options: options)
         }
@@ -210,13 +230,24 @@ open class ReerJSONDecoder {
         }
         
         var pointer = yyjson_doc_get_root(doc)
-        for key in path {
-            pointer = key.withCString { yyjson_obj_get(pointer, $0) }
+        if !path.isEmpty {
+            for key in path {
+                var k = key
+                pointer = k.withUTF8 { buf in
+                    if let base = buf.baseAddress {
+                        return yyjson_obj_getn(pointer, base, buf.count)
+                    }
+                    return yyjson_obj_getn(pointer, "", 0)
+                }
+            }
         }
         
-        let json = JSON(pointer: pointer)
-        let impl = JSONDecoderImpl(json: json, userInfo: options.userInfo, codingPathNode: .root, options: options)
-        return try impl.unbox(json, as: type, for: .root, _CodingKey?.none)
+        return try JSONDecoderImpl.decodeRoot(
+            type,
+            rootPtr: pointer,
+            options: options,
+            canReparseRaw: canReparseRaw
+        )
     }
 
     func decodeParsedValue<T: Decodable>(_ type: T.Type, from value: JSONValue, path: [String] = []) throws -> T {
@@ -230,13 +261,24 @@ open class ReerJSONDecoder {
         options: Options
     ) throws -> T {
         var pointer = value.rawValue
-        for key in path {
-            pointer = key.withCString { yyjson_obj_get(pointer, $0) }
+        if !path.isEmpty {
+            for key in path {
+                var k = key
+                pointer = k.withUTF8 { buf in
+                    if let base = buf.baseAddress {
+                        return yyjson_obj_getn(pointer, base, buf.count)
+                    }
+                    return yyjson_obj_getn(pointer, "", 0)
+                }
+            }
         }
 
-        let json = JSON(pointer: pointer)
-        let impl = JSONDecoderImpl(json: json, userInfo: options.userInfo, codingPathNode: .root, options: options)
-        return try impl.unbox(json, as: type, for: .root, _CodingKey?.none)
+        return try JSONDecoderImpl.decodeRoot(
+            type,
+            rootPtr: pointer,
+            options: options,
+            canReparseRaw: false
+        )
     }
     
     /// Decodes a top-level value of the given type from the given JSON representation.
@@ -264,11 +306,32 @@ open class ReerJSONDecoder {
         configuration: T.DecodingConfiguration
     ) throws -> T {
         let options = optionsSnapshot()
-        var flag: yyjson_read_flag = YYJSON_READ_NUMBER_AS_RAW
+        var flag: yyjson_read_flag = YYJSON_READ_BIGNUM_AS_RAW
         if options.json5 {
             flag |= YYJSON_READ_JSON5
         }
-        let doc = yyReadDocument(from: data, flags: flag)
+        do {
+            return try decodeWithFlags(type, from: data, path: path, options: options, configuration: configuration, flags: flag, canReparseRaw: true)
+        } catch _DecoderFallbackError.needsRawNumbers {
+            var rawFlag: yyjson_read_flag = YYJSON_READ_NUMBER_AS_RAW
+            if options.json5 {
+                rawFlag |= YYJSON_READ_JSON5
+            }
+            return try decodeWithFlags(type, from: data, path: path, options: options, configuration: configuration, flags: rawFlag, canReparseRaw: false)
+        }
+    }
+
+    @available(macOS 12, iOS 15, tvOS 15, watchOS 8, visionOS 1, *)
+    private func decodeWithFlags<T: DecodableWithConfiguration>(
+        _ type: T.Type,
+        from data: Data,
+        path: [String],
+        options: Options,
+        configuration: T.DecodingConfiguration,
+        flags: yyjson_read_flag,
+        canReparseRaw: Bool
+    ) throws -> T {
+        let doc = yyReadDocument(from: data, flags: flags)
         guard let doc else {
             if #available(macOS 14, iOS 17, tvOS 17, watchOS 10, visionOS 1, *) {
                 return try decodeWithFoundationDecoder(type, from: data, options: options, configuration: configuration)
@@ -285,13 +348,25 @@ open class ReerJSONDecoder {
         }
         
         var pointer = yyjson_doc_get_root(doc)
-        for key in path {
-            pointer = key.withCString { yyjson_obj_get(pointer, $0) }
+        if !path.isEmpty {
+            for key in path {
+                var k = key
+                pointer = k.withUTF8 { buf in
+                    if let base = buf.baseAddress {
+                        return yyjson_obj_getn(pointer, base, buf.count)
+                    }
+                    return yyjson_obj_getn(pointer, "", 0)
+                }
+            }
         }
         
-        let json = JSON(pointer: pointer)
-        let impl = JSONDecoderImpl(json: json, userInfo: options.userInfo, codingPathNode: .root, options: options)
-        return try impl.unbox(json, as: type, configuration: configuration, for: .root,  _CodingKey?.none)
+        return try JSONDecoderImpl.decodeRoot(
+            type,
+            rootPtr: pointer,
+            options: options,
+            configuration: configuration,
+            canReparseRaw: canReparseRaw
+        )
     }
     
     @available(macOS 12, iOS 15, tvOS 15, watchOS 8, visionOS 1, *)

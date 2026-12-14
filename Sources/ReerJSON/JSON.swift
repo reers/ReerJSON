@@ -87,6 +87,7 @@ extension JSON {
     
     @inline(__always)
     var isNumber: Bool {
+        if yyjson_is_num(pointer) { return true }
         guard let cString = yyjson_get_raw(pointer) else { return false }
         var convertedVal = yyjson_val()
         var error = yyjson_read_err()
@@ -104,6 +105,7 @@ extension JSON {
     
     @inline(__always)
     var number: Double? {
+        if yyjson_is_num(pointer) { return yyjson_get_num(pointer) }
         guard let cString = yyjson_get_raw(pointer) else { return nil }
         var convertedVal = yyjson_val()
         var error = yyjson_read_err()
@@ -124,6 +126,7 @@ extension JSON {
     
     @inline(__always)
     var numberValue: Double {
+        if yyjson_is_num(pointer) { return yyjson_get_num(pointer) }
         guard let cString = yyjson_get_raw(pointer) else { return 0 }
         var convertedVal = yyjson_val()
         var error = yyjson_read_err()
@@ -154,6 +157,15 @@ extension JSON {
     
     @inline(__always)
     func integer<T: FixedWidthInteger>() -> T? {
+        if yyjson_is_sint(pointer) {
+            return T(exactly: unsafe_yyjson_get_sint(pointer))
+        }
+        if yyjson_is_uint(pointer) {
+            return T(exactly: unsafe_yyjson_get_uint(pointer))
+        }
+        if yyjson_is_real(pointer) {
+            return T(exactly: unsafe_yyjson_get_real(pointer))
+        }
         guard let cString = yyjson_get_raw(pointer) else { return nil }
         if let value = Self.parsePlainInteger(cString, count: yyjson_get_len(pointer)) {
             return T(exactly: value)

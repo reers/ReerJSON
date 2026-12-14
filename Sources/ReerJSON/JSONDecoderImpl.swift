@@ -28,883 +28,1506 @@
 import Foundation
 import yyjson
 
-// MARK: - JSONDecoderImpl
+// MARK: - Internal Fallback Sentinel
 
-final class JSONDecoderImpl: Decoder {
-    
-    var userInfo: [CodingUserInfoKey: Any]
-    let options: ReerJSONDecoder.Options
-    
-    var codingPathNode: CodingPathNode
-    var codingPath: [CodingKey] {
-        codingPathNode.path
-    }
-    
-    init(json: JSON, userInfo: [CodingUserInfoKey: Any], codingPathNode: CodingPathNode, options: ReerJSONDecoder.Options) {
+enum _DecoderFallbackError: Error {
+    case needsRawNumbers
+}
 
-        self.codingPathNode = codingPathNode
-        self.userInfo = userInfo
-        self.options = options
-        push(value: json)
-    }
-    
-    var values: ContiguousArray<JSON> = []
-    
+// MARK: - Stack-Allocated Decoder State (Zero Heap / Zero ARC Hot Path)
+
+private enum _PathStep {
+    case key(any CodingKey)
+    case index(Int)
+}
+
+private let _inlinePathCapacity = 64
+private let _inlineIterCapacity = 64
+
+private struct _DecoderState {
+    let optionsPtr: UnsafePointer<ReerJSONDecoder.Options>
+    let isDefaultKeys: Bool
+    let json5: Bool
+    let canReparseRaw: Bool
+    let inlinePath: UnsafeMutablePointer<_PathStep>
+    var pathDepth: Int = 0
+    let overflowPathPtr: UnsafeMutablePointer<[_PathStep]>
+    let iterStack: UnsafeMutablePointer<yyjson_obj_iter>
+    var iterTop: Int = 0
+    let basePathPtr: UnsafePointer<[CodingKey]>?
+
     @inline(__always)
-    var topValue : JSON { values.last! }
-    
-    @inline(__always)
-    func push(value: __owned JSON) {
-        values.append(value)
+    init(
+        optionsPtr: UnsafePointer<ReerJSONDecoder.Options>,
+        canReparseRaw: Bool,
+        inlinePath: UnsafeMutablePointer<_PathStep>,
+        overflowPathPtr: UnsafeMutablePointer<[_PathStep]>,
+        iterStack: UnsafeMutablePointer<yyjson_obj_iter>,
+        basePathPtr: UnsafePointer<[CodingKey]>? = nil
+    ) {
+        self.optionsPtr = optionsPtr
+        self.isDefaultKeys = optionsPtr.pointee.keyDecodingStrategy.isDefault
+        self.json5 = optionsPtr.pointee.json5
+        self.canReparseRaw = canReparseRaw
+        self.inlinePath = inlinePath
+        self.overflowPathPtr = overflowPathPtr
+        self.iterStack = iterStack
+        self.basePathPtr = basePathPtr
     }
-    
+
     @inline(__always)
-    func popValue() {
-        values.removeLast()
+    var options: ReerJSONDecoder.Options { optionsPtr.pointee }
+
+    @inline(__always)
+    var userInfo: [CodingUserInfoKey: Any] {
+        if optionsPtr.pointee.userInfo.isEmpty { return [:] }
+        return optionsPtr.pointee.userInfo
     }
-    
+
+    @inline(__always)
+    mutating func pushKey(_ key: any CodingKey) {
+        let d = pathDepth
+        if d < _inlinePathCapacity {
+            inlinePath.advanced(by: d).initialize(to: .key(key))
+        } else {
+            overflowPathPtr.pointee.append(.key(key))
+        }
+        pathDepth = d &+ 1
+    }
+
+    @inline(__always)
+    mutating func pushIndex(_ index: Int) {
+        let d = pathDepth
+        if d < _inlinePathCapacity {
+            inlinePath.advanced(by: d).initialize(to: .index(index))
+        } else {
+            overflowPathPtr.pointee.append(.index(index))
+        }
+        pathDepth = d &+ 1
+    }
+
+    @inline(__always)
+    mutating func popPath() {
+        let d = pathDepth &- 1
+        pathDepth = d
+        if d < _inlinePathCapacity {
+            inlinePath.advanced(by: d).deinitialize(count: 1)
+        } else {
+            overflowPathPtr.pointee.removeLast()
+        }
+    }
+
+    mutating func deinitializeAll() {
+        let n = min(pathDepth, _inlinePathCapacity)
+        if n > 0 {
+            inlinePath.deinitialize(count: n)
+        }
+        pathDepth = 0
+        overflowPathPtr.pointee.removeAll(keepingCapacity: false)
+    }
+
+    @inline(never)
+    func buildCodingPath() -> [CodingKey] {
+        var result: [CodingKey] = basePathPtr?.pointee ?? []
+        let total = pathDepth
+        if total == 0 { return result }
+        result.reserveCapacity(result.count + total)
+        let inlineCount = min(total, _inlinePathCapacity)
+        var i = 0
+        while i < inlineCount {
+            switch inlinePath[i] {
+            case .key(let k): result.append(k)
+            case .index(let idx): result.append(_CodingKey(index: idx))
+            }
+            i &+= 1
+        }
+        if total > _inlinePathCapacity {
+            for step in overflowPathPtr.pointee {
+                switch step {
+                case .key(let k): result.append(k)
+                case .index(let idx): result.append(_CodingKey(index: idx))
+                }
+            }
+        }
+        return result
+    }
+
+    @inline(never)
+    func buildCodingPath(appending key: (some CodingKey)?) -> [CodingKey] {
+        var path = buildCodingPath()
+        if let key { path.append(key) }
+        return path
+    }
+
+    @inline(never)
+    func buildCodingPath(appendingIndex index: Int) -> [CodingKey] {
+        var path = buildCodingPath()
+        path.append(_CodingKey(index: index))
+        return path
+    }
+
+    @inline(__always)
+    mutating func allocObjIter(for objPtr: UnsafeMutablePointer<yyjson_val>?) -> UnsafeMutablePointer<yyjson_obj_iter>? {
+        let top = iterTop
+        guard top < _inlineIterCapacity else { return nil }
+        let ptr = iterStack.advanced(by: top)
+        guard yyjson_obj_iter_init(objPtr, ptr) else { return nil }
+        iterTop = top &+ 1
+        return ptr
+    }
+}
+
+/// Heap-backed `_DecoderState` used exclusively for detached `superDecoder()` instances.
+private final class _DetachedDecoderState {
+    let optionsPtr: UnsafeMutablePointer<ReerJSONDecoder.Options>
+    let overflowPathPtr: UnsafeMutablePointer<[_PathStep]>
+    let basePathPtr: UnsafeMutablePointer<[CodingKey]>
+    let inlinePath: UnsafeMutablePointer<_PathStep>
+    let iterStack: UnsafeMutablePointer<yyjson_obj_iter>
+    let statePtr: UnsafeMutablePointer<_DecoderState>
+
+    init(options: ReerJSONDecoder.Options, canReparseRaw: Bool, basePath: [CodingKey]) {
+        self.optionsPtr = .allocate(capacity: 1)
+        self.optionsPtr.initialize(to: options)
+        self.overflowPathPtr = .allocate(capacity: 1)
+        self.overflowPathPtr.initialize(to: [])
+        self.basePathPtr = .allocate(capacity: 1)
+        self.basePathPtr.initialize(to: basePath)
+        self.inlinePath = .allocate(capacity: _inlinePathCapacity)
+        self.iterStack = .allocate(capacity: _inlineIterCapacity)
+        self.statePtr = .allocate(capacity: 1)
+        self.statePtr.initialize(to: _DecoderState(
+            optionsPtr: UnsafePointer(optionsPtr),
+            canReparseRaw: canReparseRaw,
+            inlinePath: inlinePath,
+            overflowPathPtr: overflowPathPtr,
+            iterStack: iterStack,
+            basePathPtr: UnsafePointer(basePathPtr)
+        ))
+    }
+
+    deinit {
+        statePtr.pointee.deinitializeAll()
+        statePtr.deinitialize(count: 1)
+        statePtr.deallocate()
+        inlinePath.deallocate()
+        iterStack.deallocate()
+        basePathPtr.deinitialize(count: 1)
+        basePathPtr.deallocate()
+        overflowPathPtr.deinitialize(count: 1)
+        overflowPathPtr.deallocate()
+        optionsPtr.deinitialize(count: 1)
+        optionsPtr.deallocate()
+    }
+}
+
+/// Wrapper returned by `superDecoder()` so the detached state lives as long as the returned `Decoder`.
+private struct _SuperJSONDecoder: Decoder {
+    let storage: _DetachedDecoderState
+    let valuePtr: UnsafeMutablePointer<yyjson_val>?
+
+    var codingPath: [CodingKey] { storage.statePtr.pointee.buildCodingPath() }
+    var userInfo: [CodingUserInfoKey: Any] { storage.statePtr.pointee.userInfo }
+
     func container<Key: CodingKey>(keyedBy type: Key.Type) throws -> KeyedDecodingContainer<Key> {
-        switch topValue.type {
-        case .object:
-            switch options.keyDecodingStrategy {
-            case .useDefaultKeys:
-                let container = try DefaultKeyedDecodingContainer<Key>(impl: self, codingPathNode: codingPathNode)
+        try _JSONDecoder(state: storage.statePtr, valuePtr: valuePtr).container(keyedBy: type)
+    }
+
+    func unkeyedContainer() throws -> UnkeyedDecodingContainer {
+        try _JSONDecoder(state: storage.statePtr, valuePtr: valuePtr).unkeyedContainer()
+    }
+
+    func singleValueContainer() throws -> SingleValueDecodingContainer {
+        _SuperSingleValueContainer(storage: storage, valuePtr: valuePtr)
+    }
+}
+
+private struct _SuperSingleValueContainer: SingleValueDecodingContainer {
+    let storage: _DetachedDecoderState
+    let valuePtr: UnsafeMutablePointer<yyjson_val>?
+
+    @inline(__always)
+    private var inner: _JSONDecoder { _JSONDecoder(state: storage.statePtr, valuePtr: valuePtr) }
+
+    var codingPath: [CodingKey] { inner.codingPath }
+    func decodeNil() -> Bool { inner.decodeNil() }
+    func decode(_ type: Bool.Type) throws -> Bool { try inner.decode(type) }
+    func decode(_ type: String.Type) throws -> String { try inner.decode(type) }
+    func decode(_ type: Double.Type) throws -> Double { try inner.decode(type) }
+    func decode(_ type: Float.Type) throws -> Float { try inner.decode(type) }
+    func decode(_ type: Int.Type) throws -> Int { try inner.decode(type) }
+    func decode(_ type: Int8.Type) throws -> Int8 { try inner.decode(type) }
+    func decode(_ type: Int16.Type) throws -> Int16 { try inner.decode(type) }
+    func decode(_ type: Int32.Type) throws -> Int32 { try inner.decode(type) }
+    func decode(_ type: Int64.Type) throws -> Int64 { try inner.decode(type) }
+    @available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, macCatalyst 18.0, visionOS 2.0, *)
+    func decode(_ type: Int128.Type) throws -> Int128 { try inner.decode(type) }
+    func decode(_ type: UInt.Type) throws -> UInt { try inner.decode(type) }
+    func decode(_ type: UInt8.Type) throws -> UInt8 { try inner.decode(type) }
+    func decode(_ type: UInt16.Type) throws -> UInt16 { try inner.decode(type) }
+    func decode(_ type: UInt32.Type) throws -> UInt32 { try inner.decode(type) }
+    func decode(_ type: UInt64.Type) throws -> UInt64 { try inner.decode(type) }
+    @available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, macCatalyst 18.0, visionOS 2.0, *)
+    func decode(_ type: UInt128.Type) throws -> UInt128 { try inner.decode(type) }
+    func decode<T: Decodable>(_ type: T.Type) throws -> T { try inner.decode(type) }
+}
+
+// MARK: - Fast Pure-Swift ISO-8601 Parser (RFC 3339 / Foundation .withInternetDateTime)
+
+@inline(__always)
+private func _parseTwoDigits(_ p: UnsafePointer<UInt8>, _ offset: Int) -> Int {
+    let d0 = Int(p[offset]) &- 48
+    let d1 = Int(p[offset &+ 1]) &- 48
+    if (d0 | d1) < 0 || d0 > 9 || d1 > 9 { return -1 }
+    return d0 &* 10 &+ d1
+}
+
+@inline(__always)
+private func _parseFourDigits(_ p: UnsafePointer<UInt8>, _ offset: Int) -> Int {
+    let d0 = Int(p[offset]) &- 48
+    let d1 = Int(p[offset &+ 1]) &- 48
+    let d2 = Int(p[offset &+ 2]) &- 48
+    let d3 = Int(p[offset &+ 3]) &- 48
+    if (d0 | d1 | d2 | d3) < 0 || d0 > 9 || d1 > 9 || d2 > 9 || d3 > 9 { return -1 }
+    return d0 &* 1000 &+ d1 &* 100 &+ d2 &* 10 &+ d3
+}
+
+/// Fast path for strict Internet Date-Time ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ` or `±HH:MM`).
+/// Returns `nil` for any other format so the caller falls back to `_iso8601Formatter`.
+@inline(__always)
+private func _parseFastISO8601(_ ptr: UnsafePointer<UInt8>, count: Int) -> Date? {
+    // 20 bytes: YYYY-MM-DDTHH:MM:SSZ
+    // 25 bytes: YYYY-MM-DDTHH:MM:SS+HH:MM or -HH:MM
+    guard count == 20 || count == 25 else { return nil }
+    guard ptr[4] == 0x2D, ptr[7] == 0x2D, ptr[10] == 0x54, ptr[13] == 0x3A, ptr[16] == 0x3A else {
+        return nil
+    }
+    let year = _parseFourDigits(ptr, 0)
+    let month = _parseTwoDigits(ptr, 5)
+    let day = _parseTwoDigits(ptr, 8)
+    let hour = _parseTwoDigits(ptr, 11)
+    let minute = _parseTwoDigits(ptr, 14)
+    let second = _parseTwoDigits(ptr, 17)
+    guard year >= 0, month >= 1, month <= 12, day >= 1,
+          hour >= 0, hour <= 23, minute >= 0, minute <= 59, second >= 0, second <= 59 else {
+        return nil
+    }
+
+    let maxDay: Int
+    switch month {
+    case 1, 3, 5, 7, 8, 10, 12: maxDay = 31
+    case 4, 6, 9, 11: maxDay = 30
+    default:
+        let isLeap = (year % 4 == 0) && (year % 100 != 0 || year % 400 == 0)
+        maxDay = isLeap ? 29 : 28
+    }
+    guard day <= maxDay else { return nil }
+
+    let tzOffsetSeconds: Int
+    let tzByte = ptr[19]
+    if count == 20 {
+        guard tzByte == 0x5A else { return nil } // 'Z'
+        tzOffsetSeconds = 0
+    } else {
+        guard (tzByte == 0x2B || tzByte == 0x2D), ptr[22] == 0x3A else { return nil }
+        let tzHour = _parseTwoDigits(ptr, 20)
+        let tzMin = _parseTwoDigits(ptr, 23)
+        guard tzHour >= 0, tzHour <= 23, tzMin >= 0, tzMin <= 59 else { return nil }
+        let mag = tzHour &* 3600 &+ tzMin &* 60
+        tzOffsetSeconds = tzByte == 0x2B ? mag : -mag
+    }
+
+    // Howard Hinnant's civil-from-days inverse (days since 1970-01-01).
+    let y = year &- (month <= 2 ? 1 : 0)
+    let era = (y >= 0 ? y : y &- 399) / 400
+    let yoe = y &- era &* 400
+    let doy = (153 &* (month &+ (month > 2 ? -3 : 9)) &+ 2) / 5 &+ day &- 1
+    let doe = yoe &* 365 &+ yoe / 4 &- yoe / 100 &+ doy
+    let days = era &* 146097 &+ doe &- 719468
+    let totalSeconds = Int64(days) &* 86400 &+ Int64(hour) &* 3600 &+ Int64(minute) &* 60 &+ Int64(second) &- Int64(tzOffsetSeconds)
+    return Date(timeIntervalSince1970: Double(totalSeconds))
+}
+
+// MARK: - JSONDecoderImpl Entry Points
+
+enum JSONDecoderImpl {
+    @inline(__always)
+    static func decodeRoot<T: Decodable>(
+        _ type: T.Type,
+        rootPtr: UnsafeMutablePointer<yyjson_val>?,
+        options: ReerJSONDecoder.Options,
+        canReparseRaw: Bool
+    ) throws -> T {
+        var optionsCopy = options
+        var overflowPath: [_PathStep] = []
+        return try withUnsafePointer(to: &optionsCopy) { optionsPtr in
+            try withUnsafeMutablePointer(to: &overflowPath) { overflowPtr in
+                try withUnsafeTemporaryAllocation(of: _PathStep.self, capacity: _inlinePathCapacity) { pathBuf in
+                    try withUnsafeTemporaryAllocation(of: yyjson_obj_iter.self, capacity: _inlineIterCapacity) { iterBuf in
+                        var state = _DecoderState(
+                            optionsPtr: optionsPtr,
+                            canReparseRaw: canReparseRaw,
+                            inlinePath: pathBuf.baseAddress!,
+                            overflowPathPtr: overflowPtr,
+                            iterStack: iterBuf.baseAddress!
+                        )
+                        defer { state.deinitializeAll() }
+                        return try withUnsafeMutablePointer(to: &state) { statePtr in
+                            let decoder = _JSONDecoder(state: statePtr, valuePtr: rootPtr)
+                            return try decoder.unbox(JSON(pointer: rootPtr), as: type, additionalKey: _CodingKey?.none)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #if !os(Linux)
+    @available(macOS 12, iOS 15, tvOS 15, watchOS 8, visionOS 1, *)
+    @inline(__always)
+    static func decodeRoot<T: DecodableWithConfiguration>(
+        _ type: T.Type,
+        rootPtr: UnsafeMutablePointer<yyjson_val>?,
+        options: ReerJSONDecoder.Options,
+        configuration: T.DecodingConfiguration,
+        canReparseRaw: Bool
+    ) throws -> T {
+        var optionsCopy = options
+        var overflowPath: [_PathStep] = []
+        return try withUnsafePointer(to: &optionsCopy) { optionsPtr in
+            try withUnsafeMutablePointer(to: &overflowPath) { overflowPtr in
+                try withUnsafeTemporaryAllocation(of: _PathStep.self, capacity: _inlinePathCapacity) { pathBuf in
+                    try withUnsafeTemporaryAllocation(of: yyjson_obj_iter.self, capacity: _inlineIterCapacity) { iterBuf in
+                        var state = _DecoderState(
+                            optionsPtr: optionsPtr,
+                            canReparseRaw: canReparseRaw,
+                            inlinePath: pathBuf.baseAddress!,
+                            overflowPathPtr: overflowPtr,
+                            iterStack: iterBuf.baseAddress!
+                        )
+                        defer { state.deinitializeAll() }
+                        return try withUnsafeMutablePointer(to: &state) { statePtr in
+                            let decoder = _JSONDecoder(state: statePtr, valuePtr: rootPtr)
+                            return try type.init(from: decoder, configuration: configuration)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #endif
+}
+
+// MARK: - _JSONDecoder (16 bytes: fits inline in `any Decoder` existential — zero heap allocation, zero ARC)
+
+private struct _JSONDecoder: Decoder {
+    let state: UnsafeMutablePointer<_DecoderState>
+    let valuePtr: UnsafeMutablePointer<yyjson_val>?
+
+    @inline(__always)
+    var topValue: JSON { JSON(pointer: valuePtr) }
+
+    var codingPath: [CodingKey] {
+        state.pointee.buildCodingPath()
+    }
+
+    var userInfo: [CodingUserInfoKey: Any] {
+        state.pointee.userInfo
+    }
+
+    func container<Key: CodingKey>(keyedBy type: Key.Type) throws -> KeyedDecodingContainer<Key> {
+        if yyjson_is_obj(valuePtr) {
+            if state.pointee.isDefaultKeys {
+                let iterPtr = state.pointee.allocObjIter(for: valuePtr)
+                let container = DefaultKeyedDecodingContainer<Key>(state: state, objectPtr: valuePtr, iterPtr: iterPtr)
                 return KeyedDecodingContainer(container)
-            default:
-                let container = try PreTransformKeyedDecodingContainer<Key>(impl: self, codingPathNode: codingPathNode)
+            } else {
+                let container = try PreTransformKeyedDecodingContainer<Key>(state: state, objectPtr: valuePtr)
                 return KeyedDecodingContainer(container)
             }
-        case .null:
+        }
+        return try throwContainerError(keyedBy: type)
+    }
+
+    @inline(never)
+    private func throwContainerError<Key: CodingKey>(keyedBy type: Key.Type) throws -> KeyedDecodingContainer<Key> {
+        if yyjson_is_null(valuePtr) {
             throw DecodingError.valueNotFound([String: Any].self, DecodingError.Context(
                 codingPath: codingPath,
                 debugDescription: "Cannot get keyed decoding container -- found null value instead"
             ))
-        default:
-            throw DecodingError.typeMismatch([String: Any].self, DecodingError.Context(
-                codingPath: codingPath,
-                debugDescription: "Expected to decode \([String: Any].self) but found \(topValue.debugDataTypeDescription) instead."
-            ))
         }
+        throw DecodingError.typeMismatch([String: Any].self, DecodingError.Context(
+            codingPath: codingPath,
+            debugDescription: "Expected to decode \([String: Any].self) but found \(topValue.debugDataTypeDescription) instead."
+        ))
     }
-    
+
     func unkeyedContainer() throws -> UnkeyedDecodingContainer {
-        switch topValue.type {
-        case .array:
-            return try JSONUnkeyedDecodingContainer(impl: self, codingPathNode: codingPathNode)
-        case .null:
+        if yyjson_is_arr(valuePtr) {
+            return JSONUnkeyedDecodingContainer(state: state, arrayPtr: valuePtr)
+        }
+        return try throwUnkeyedContainerError()
+    }
+
+    @inline(never)
+    private func throwUnkeyedContainerError() throws -> UnkeyedDecodingContainer {
+        if yyjson_is_null(valuePtr) {
             throw DecodingError.valueNotFound([Any].self, DecodingError.Context(
                 codingPath: codingPath,
                 debugDescription: "Cannot get unkeyed decoding container -- found null value instead"
             ))
-        default:
-            throw DecodingError.typeMismatch([Any].self, DecodingError.Context(
-                codingPath: codingPath,
-                debugDescription: "Expected to decode \([Any].self) but found \(topValue.debugDataTypeDescription) instead."
-            ))
         }
+        throw DecodingError.typeMismatch([Any].self, DecodingError.Context(
+            codingPath: codingPath,
+            debugDescription: "Expected to decode \([Any].self) but found \(topValue.debugDataTypeDescription) instead."
+        ))
     }
-    
+
     func singleValueContainer() throws -> SingleValueDecodingContainer {
         return self
     }
-    
+
+    @inline(never)
     func createTypeMismatchError(type: Any.Type, for path: [CodingKey], value: JSON) -> DecodingError {
         return DecodingError.typeMismatch(type, .init(
             codingPath: path,
             debugDescription: "Expected to decode \(type) but found \(value.debugDataTypeDescription) instead."
         ))
     }
-    
-    // Instead of creating a new JSONDecoderImpl for passing to methods that take Decoder arguments, wrap the access in this method, which temporarily mutates this JSONDecoderImpl instance with the nested value and its coding path.
-    @inline(__always)
-    func with<T>(value: JSON, path: CodingPathNode?, perform closure: () throws -> T) rethrows -> T {
-        let oldPath = codingPathNode
-        if let path {
-            codingPathNode = path
-        }
-        push(value: value)
 
-        defer {
-            if path != nil {
-                codingPathNode = oldPath
-            }
-            popValue()
-        }
-
-        return try closure()
-    }
-    
     @inline(__always)
     func checkNotNull<T>(
         _ value: JSON,
         expectedType: T.Type,
-        for codingPathNode: CodingPathNode,
-        _ additionalKey: (some CodingKey)? = nil
+        additionalKey: (some CodingKey)? = nil
     ) throws {
-        if value.isNull {
-            throw DecodingError.valueNotFound(expectedType, DecodingError.Context(
-                codingPath: codingPathNode.path(byAppending: additionalKey),
-                debugDescription: "Cannot get value of type \(expectedType) -- found null value instead"
-            ))
+        if yyjson_is_null(value.pointer) {
+            throw throwValueNotFound(expectedType, additionalKey: additionalKey)
         }
     }
-    
+
+    @inline(never)
+    private func throwValueNotFound<T>(_ expectedType: T.Type, additionalKey: (some CodingKey)?) -> DecodingError {
+        DecodingError.valueNotFound(expectedType, DecodingError.Context(
+            codingPath: state.pointee.buildCodingPath(appending: additionalKey),
+            debugDescription: "Cannot get value of type \(expectedType) -- found null value instead"
+        ))
+    }
+
+    // MARK: - Unboxing
+
     @inline(__always)
     func unbox<T: Decodable>(
         _ value: JSON,
         as type: T.Type,
-        for codingPathNode: CodingPathNode,
-        _ additionalKey: (some CodingKey)? = nil
+        additionalKey: (some CodingKey)? = nil
     ) throws -> T {
         if type == Date.self {
-            return try unboxDate(from: value, for: codingPathNode, additionalKey) as! T
+            return try unboxDate(from: value, additionalKey: additionalKey) as! T
         }
         if type == Data.self {
-            return try unboxData(from: value, for: codingPathNode, additionalKey) as! T
+            return try unboxData(from: value, additionalKey: additionalKey) as! T
         }
         if type == URL.self {
-            return try unboxURL(from: value, for: codingPathNode, additionalKey) as! T
+            return try unboxURL(from: value, additionalKey: additionalKey) as! T
         }
         if type == Decimal.self {
-            return try unboxDecimal(from: value, for: codingPathNode, additionalKey) as! T
+            return try unboxDecimal(from: value, additionalKey: additionalKey) as! T
         }
-        // Dictionary
-        if !options.keyDecodingStrategy.isDefault, let dictType = type as? StringDecodableDictionary.Type {
-            return try unboxDictionary(from: value, as: dictType, for: codingPathNode, additionalKey)
+        if !state.pointee.isDefaultKeys, let dictType = type as? StringDecodableDictionary.Type {
+            return try unboxDictionary(from: value, as: dictType, additionalKey: additionalKey)
         }
-        // Array (Written for performance.)
-        if type == [String].self {
-            return try unboxArray(from: value, as: [String].self, for: codingPathNode, additionalKey) as! T
-        }
+        // High-frequency array fast paths (including nested Double arrays for GeoJSON/numeric payloads).
         if type == [Double].self {
-            return try unboxArray(from: value, as: [Double].self, for: codingPathNode, additionalKey) as! T
+            return try unboxDoubleArray(from: value.pointer, additionalKey: additionalKey) as! T
         }
-        if type == [Float].self {
-            return try unboxArray(from: value, as: [Float].self, for: codingPathNode, additionalKey) as! T
+        if type == [[Double]].self {
+            return try unboxDoubleArray2D(from: value.pointer, additionalKey: additionalKey) as! T
+        }
+        if type == [[[Double]]].self {
+            return try unboxDoubleArray3D(from: value.pointer, additionalKey: additionalKey) as! T
+        }
+        if type == [String].self {
+            return try unboxStringArray(from: value.pointer, additionalKey: additionalKey) as! T
         }
         if type == [Int].self {
-            return try unboxArray(from: value, as: [Int].self, for: codingPathNode, additionalKey) as! T
+            return try unboxIntegerArray(from: value.pointer, as: Int.self, additionalKey: additionalKey) as! T
+        }
+        if type == [Float].self {
+            return try unboxFloatArray(from: value.pointer, additionalKey: additionalKey) as! T
+        }
+        if type == [Bool].self {
+            return try unboxBoolArray(from: value.pointer, additionalKey: additionalKey) as! T
         }
         if type == [Int8].self {
-            return try unboxArray(from: value, as: [Int8].self, for: codingPathNode, additionalKey) as! T
+            return try unboxIntegerArray(from: value.pointer, as: Int8.self, additionalKey: additionalKey) as! T
         }
         if type == [Int16].self {
-            return try unboxArray(from: value, as: [Int16].self, for: codingPathNode, additionalKey) as! T
+            return try unboxIntegerArray(from: value.pointer, as: Int16.self, additionalKey: additionalKey) as! T
         }
         if type == [Int32].self {
-            return try unboxArray(from: value, as: [Int32].self, for: codingPathNode, additionalKey) as! T
+            return try unboxIntegerArray(from: value.pointer, as: Int32.self, additionalKey: additionalKey) as! T
         }
         if type == [Int64].self {
-            return try unboxArray(from: value, as: [Int64].self, for: codingPathNode, additionalKey) as! T
+            return try unboxIntegerArray(from: value.pointer, as: Int64.self, additionalKey: additionalKey) as! T
         }
         if type == [UInt].self {
-            return try unboxArray(from: value, as: [UInt].self, for: codingPathNode, additionalKey) as! T
+            return try unboxIntegerArray(from: value.pointer, as: UInt.self, additionalKey: additionalKey) as! T
         }
         if type == [UInt8].self {
-            return try unboxArray(from: value, as: [UInt8].self, for: codingPathNode, additionalKey) as! T
+            return try unboxIntegerArray(from: value.pointer, as: UInt8.self, additionalKey: additionalKey) as! T
         }
         if type == [UInt16].self {
-            return try unboxArray(from: value, as: [UInt16].self, for: codingPathNode, additionalKey) as! T
+            return try unboxIntegerArray(from: value.pointer, as: UInt16.self, additionalKey: additionalKey) as! T
         }
         if type == [UInt32].self {
-            return try unboxArray(from: value, as: [UInt32].self, for: codingPathNode, additionalKey) as! T
+            return try unboxIntegerArray(from: value.pointer, as: UInt32.self, additionalKey: additionalKey) as! T
         }
         if type == [UInt64].self {
-            return try unboxArray(from: value, as: [UInt64].self, for: codingPathNode, additionalKey) as! T
+            return try unboxIntegerArray(from: value.pointer, as: UInt64.self, additionalKey: additionalKey) as! T
         }
-        return try with(value: value, path: codingPathNode.appending(additionalKey)) {
-            try type.init(from: self)
+
+        let savedIterTop = state.pointee.iterTop
+        if let key = additionalKey {
+            state.pointee.pushKey(key)
         }
+        defer {
+            if additionalKey != nil {
+                state.pointee.popPath()
+            }
+            state.pointee.iterTop = savedIterTop
+        }
+        return try type.init(from: _JSONDecoder(state: state, valuePtr: value.pointer))
     }
-    
-#if !os(Linux)
+
     @inline(__always)
-    func unbox<T: DecodableWithConfiguration>(
+    func unboxWithIndex<T: Decodable>(
         _ value: JSON,
         as type: T.Type,
-        configuration: T.DecodingConfiguration,
-        for codingPathNode: CodingPathNode,
-        _ additionalKey: (some CodingKey)? = nil
+        index: Int
     ) throws -> T {
-        return try with(value: value, path: codingPathNode.appending(additionalKey)) {
-            try type.init(from: self, configuration: configuration)
+        if type == Date.self {
+            return try unboxDate(from: value, additionalKey: _CodingKey(index: index)) as! T
+        }
+        if type == Data.self {
+            return try unboxData(from: value, additionalKey: _CodingKey(index: index)) as! T
+        }
+        if type == URL.self {
+            return try unboxURL(from: value, additionalKey: _CodingKey(index: index)) as! T
+        }
+        if type == Decimal.self {
+            return try unboxDecimal(from: value, additionalKey: _CodingKey(index: index)) as! T
+        }
+        if type == [Double].self {
+            return try unboxDoubleArray(from: value.pointer, additionalIndex: index) as! T
+        }
+        if type == [[Double]].self {
+            return try unboxDoubleArray2D(from: value.pointer, additionalIndex: index) as! T
+        }
+        if type == [[[Double]]].self {
+            return try unboxDoubleArray3D(from: value.pointer, additionalIndex: index) as! T
+        }
+        if type == [String].self {
+            return try unboxStringArray(from: value.pointer, additionalIndex: index) as! T
+        }
+        if type == [Int].self {
+            return try unboxIntegerArray(from: value.pointer, as: Int.self, additionalIndex: index) as! T
+        }
+        if !state.pointee.isDefaultKeys, let dictType = type as? StringDecodableDictionary.Type {
+            return try unboxDictionary(from: value, as: dictType, additionalKey: _CodingKey(index: index))
+        }
+        if type == [Float].self {
+            return try unboxFloatArray(from: value.pointer, additionalIndex: index) as! T
+        }
+        if type == [Bool].self {
+            return try unboxBoolArray(from: value.pointer, additionalIndex: index) as! T
+        }
+
+        let savedIterTop = state.pointee.iterTop
+        state.pointee.pushIndex(index)
+        defer {
+            state.pointee.popPath()
+            state.pointee.iterTop = savedIterTop
+        }
+        return try type.init(from: _JSONDecoder(state: state, valuePtr: value.pointer))
+    }
+
+    // MARK: - Specialized Array Fast Paths (Zero Path Allocation, Direct Buffer Fill)
+
+    @inline(__always)
+    private func unboxDoubleArray(
+        from ptr: UnsafeMutablePointer<yyjson_val>?,
+        additionalKey: (some CodingKey)? = _CodingKey?.none,
+        additionalIndex: Int? = nil
+    ) throws -> [Double] {
+        guard yyjson_is_arr(ptr) else {
+            throw tryArrayError(ptr, expectedType: [Double].self, additionalKey: additionalKey, additionalIndex: additionalIndex)
+        }
+        let count = Int(yyjson_arr_size(ptr))
+        if count == 0 { return [] }
+        let json5 = state.pointee.json5
+        return try Array<Double>(unsafeUninitializedCapacity: count) { buf, initializedCount in
+            var cur = yyjson_arr_get_first(ptr)
+            var i = 0
+            while i < count {
+                if yyjson_is_real(cur) {
+                    let v = unsafe_yyjson_get_real(cur)
+                    if _fastPath(v.isFinite || json5) {
+                        buf[i] = v
+                    } else {
+                        initializedCount = i
+                        throw throwNonFiniteError(JSON(pointer: cur))
+                    }
+                } else if yyjson_is_sint(cur) {
+                    buf[i] = Double(unsafe_yyjson_get_sint(cur))
+                } else if yyjson_is_uint(cur) {
+                    buf[i] = Double(unsafe_yyjson_get_uint(cur))
+                } else {
+                    initializedCount = i
+                    let val = try unboxFloatingPointSlow(from: JSON(pointer: cur), as: Double.self, additionalKey: additionalKey, additionalIndex: additionalIndex, elementIndex: i)
+                    buf[i] = val
+                }
+                cur = unsafe_yyjson_get_next(cur)
+                i &+= 1
+            }
+            initializedCount = count
         }
     }
-    #endif
-    
-    private func unboxDate<K: CodingKey>(from value: JSON, for codingPathNode: CodingPathNode, _ additionalKey: K? = nil) throws -> Date {
-        try checkNotNull(value, expectedType: Date.self, for: codingPathNode, additionalKey)
-        
-        switch options.dateDecodingStrategy {
-        case .deferredToDate:
-            return try with(value: value, path: codingPathNode.appending(additionalKey)) {
-                try Date(from: self)
+
+    @inline(__always)
+    private func unboxDoubleArray2D(
+        from ptr: UnsafeMutablePointer<yyjson_val>?,
+        additionalKey: (some CodingKey)? = _CodingKey?.none,
+        additionalIndex: Int? = nil
+    ) throws -> [[Double]] {
+        guard yyjson_is_arr(ptr) else {
+            throw tryArrayError(ptr, expectedType: [[Double]].self, additionalKey: additionalKey, additionalIndex: additionalIndex)
+        }
+        let count = Int(yyjson_arr_size(ptr))
+        if count == 0 { return [] }
+        return try Array<[Double]>(unsafeUninitializedCapacity: count) { buf, initializedCount in
+            var cur = yyjson_arr_get_first(ptr)
+            var i = 0
+            while i < count {
+                do {
+                    buf.initializeElement(at: i, to: try unboxDoubleArray(from: cur, additionalIndex: i))
+                } catch {
+                    initializedCount = i
+                    throw error
+                }
+                cur = unsafe_yyjson_get_next(cur)
+                i &+= 1
             }
+            initializedCount = count
+        }
+    }
+
+    @inline(__always)
+    private func unboxDoubleArray3D(
+        from ptr: UnsafeMutablePointer<yyjson_val>?,
+        additionalKey: (some CodingKey)? = _CodingKey?.none,
+        additionalIndex: Int? = nil
+    ) throws -> [[[Double]]] {
+        guard yyjson_is_arr(ptr) else {
+            throw tryArrayError(ptr, expectedType: [[[Double]]].self, additionalKey: additionalKey, additionalIndex: additionalIndex)
+        }
+        let count = Int(yyjson_arr_size(ptr))
+        if count == 0 { return [] }
+        return try Array<[[Double]]>(unsafeUninitializedCapacity: count) { buf, initializedCount in
+            var cur = yyjson_arr_get_first(ptr)
+            var i = 0
+            while i < count {
+                do {
+                    buf.initializeElement(at: i, to: try unboxDoubleArray2D(from: cur, additionalIndex: i))
+                } catch {
+                    initializedCount = i
+                    throw error
+                }
+                cur = unsafe_yyjson_get_next(cur)
+                i &+= 1
+            }
+            initializedCount = count
+        }
+    }
+
+    @inline(__always)
+    private func unboxFloatArray(
+        from ptr: UnsafeMutablePointer<yyjson_val>?,
+        additionalKey: (some CodingKey)? = _CodingKey?.none,
+        additionalIndex: Int? = nil
+    ) throws -> [Float] {
+        guard yyjson_is_arr(ptr) else {
+            throw tryArrayError(ptr, expectedType: [Float].self, additionalKey: additionalKey, additionalIndex: additionalIndex)
+        }
+        let count = Int(yyjson_arr_size(ptr))
+        if count == 0 { return [] }
+        let json5 = state.pointee.json5
+        return try Array<Float>(unsafeUninitializedCapacity: count) { buf, initializedCount in
+            var cur = yyjson_arr_get_first(ptr)
+            var i = 0
+            while i < count {
+                if yyjson_is_real(cur) {
+                    let v = unsafe_yyjson_get_real(cur)
+                    if _fastPath(v.isFinite || json5) {
+                        buf[i] = Float(v)
+                    } else {
+                        initializedCount = i
+                        throw throwNonFiniteError(JSON(pointer: cur))
+                    }
+                } else if yyjson_is_sint(cur) {
+                    buf[i] = Float(unsafe_yyjson_get_sint(cur))
+                } else if yyjson_is_uint(cur) {
+                    buf[i] = Float(unsafe_yyjson_get_uint(cur))
+                } else {
+                    initializedCount = i
+                    let val = try unboxFloatingPointSlow(from: JSON(pointer: cur), as: Float.self, additionalKey: additionalKey, additionalIndex: additionalIndex, elementIndex: i)
+                    buf[i] = val
+                }
+                cur = unsafe_yyjson_get_next(cur)
+                i &+= 1
+            }
+            initializedCount = count
+        }
+    }
+
+    @inline(__always)
+    private func unboxStringArray(
+        from ptr: UnsafeMutablePointer<yyjson_val>?,
+        additionalKey: (some CodingKey)? = _CodingKey?.none,
+        additionalIndex: Int? = nil
+    ) throws -> [String] {
+        guard yyjson_is_arr(ptr) else {
+            throw tryArrayError(ptr, expectedType: [String].self, additionalKey: additionalKey, additionalIndex: additionalIndex)
+        }
+        let count = Int(yyjson_arr_size(ptr))
+        if count == 0 { return [] }
+        let json5 = state.pointee.json5
+        return try Array<String>(unsafeUninitializedCapacity: count) { buf, initializedCount in
+            var cur = yyjson_arr_get_first(ptr)
+            var i = 0
+            while i < count {
+                let elem = JSON(pointer: cur)
+                guard let str = json5 ? elem.stringWhenJSON5 : elem.string else {
+                    initializedCount = i
+                    throw createTypeMismatchError(
+                        type: String.self,
+                        for: buildElementPath(additionalKey: additionalKey, additionalIndex: additionalIndex, elementIndex: nil),
+                        value: elem
+                    )
+                }
+                buf.initializeElement(at: i, to: str)
+                cur = unsafe_yyjson_get_next(cur)
+                i &+= 1
+            }
+            initializedCount = count
+        }
+    }
+
+    @inline(__always)
+    private func unboxBoolArray(
+        from ptr: UnsafeMutablePointer<yyjson_val>?,
+        additionalKey: (some CodingKey)? = _CodingKey?.none,
+        additionalIndex: Int? = nil
+    ) throws -> [Bool] {
+        guard yyjson_is_arr(ptr) else {
+            throw tryArrayError(ptr, expectedType: [Bool].self, additionalKey: additionalKey, additionalIndex: additionalIndex)
+        }
+        let count = Int(yyjson_arr_size(ptr))
+        if count == 0 { return [] }
+        return try Array<Bool>(unsafeUninitializedCapacity: count) { buf, initializedCount in
+            var cur = yyjson_arr_get_first(ptr)
+            var i = 0
+            while i < count {
+                guard yyjson_is_bool(cur) else {
+                    initializedCount = i
+                    throw createTypeMismatchError(
+                        type: Bool.self,
+                        for: buildElementPath(additionalKey: additionalKey, additionalIndex: additionalIndex, elementIndex: i),
+                        value: JSON(pointer: cur)
+                    )
+                }
+                buf[i] = unsafe_yyjson_get_bool(cur)
+                cur = unsafe_yyjson_get_next(cur)
+                i &+= 1
+            }
+            initializedCount = count
+        }
+    }
+
+    @inline(__always)
+    private func unboxIntegerArray<I: FixedWidthInteger>(
+        from ptr: UnsafeMutablePointer<yyjson_val>?,
+        as type: I.Type,
+        additionalKey: (some CodingKey)? = _CodingKey?.none,
+        additionalIndex: Int? = nil
+    ) throws -> [I] {
+        guard yyjson_is_arr(ptr) else {
+            throw tryArrayError(ptr, expectedType: [I].self, additionalKey: additionalKey, additionalIndex: additionalIndex)
+        }
+        let count = Int(yyjson_arr_size(ptr))
+        if count == 0 { return [] }
+        return try Array<I>(unsafeUninitializedCapacity: count) { buf, initializedCount in
+            var cur = yyjson_arr_get_first(ptr)
+            var i = 0
+            while i < count {
+                let elem = JSON(pointer: cur)
+                if let intVal: I = elem.integer() {
+                    buf[i] = intVal
+                } else {
+                    initializedCount = i
+                    throw throwIntegerError(elem, expectedType: I.self, additionalKey: additionalKey, additionalIndex: additionalIndex, elementIndex: i)
+                }
+                cur = unsafe_yyjson_get_next(cur)
+                i &+= 1
+            }
+            initializedCount = count
+        }
+    }
+
+    @inline(never)
+    private func buildElementPath(
+        additionalKey: (some CodingKey)?,
+        additionalIndex: Int?,
+        elementIndex: Int?
+    ) -> [CodingKey] {
+        var path = state.pointee.buildCodingPath()
+        if let additionalKey { path.append(additionalKey) }
+        if let additionalIndex { path.append(_CodingKey(index: additionalIndex)) }
+        if let elementIndex { path.append(_CodingKey(index: elementIndex)) }
+        return path
+    }
+
+    @inline(never)
+    private func tryArrayError<T>(
+        _ ptr: UnsafeMutablePointer<yyjson_val>?,
+        expectedType: T.Type,
+        additionalKey: (some CodingKey)?,
+        additionalIndex: Int?
+    ) -> DecodingError {
+        let path = buildElementPath(additionalKey: additionalKey, additionalIndex: additionalIndex, elementIndex: nil)
+        if yyjson_is_null(ptr) {
+            return DecodingError.valueNotFound(expectedType, DecodingError.Context(
+                codingPath: path,
+                debugDescription: "Cannot get value of type \(expectedType) -- found null value instead"
+            ))
+        }
+        return createTypeMismatchError(type: expectedType, for: path, value: JSON(pointer: ptr))
+    }
+
+    @inline(never)
+    private func throwNonFiniteError(_ value: JSON) -> DecodingError {
+        DecodingError.dataCorrupted(.init(
+            codingPath: codingPath,
+            debugDescription: "Number \(value.debugDataTypeDescription) is not representable in Swift."
+        ))
+    }
+
+    @inline(never)
+    private func unboxFloatingPointSlow<F: BinaryFloatingPoint & LosslessStringConvertible>(
+        from value: JSON,
+        as type: F.Type,
+        additionalKey: (some CodingKey)?,
+        additionalIndex: Int?,
+        elementIndex: Int?
+    ) throws -> F {
+        if let numberValue = value.number {
+            guard numberValue.isFinite || state.pointee.json5 else {
+                throw throwNonFiniteError(value)
+            }
+            return F(numberValue)
+        }
+        if case .convertFromString(let posInf, let negInf, let nan) = state.pointee.options.nonConformingFloatDecodingStrategy,
+           let string = state.pointee.json5 ? value.stringWhenJSON5 : value.string {
+            if string == posInf { return F.infinity }
+            if string == negInf { return -F.infinity }
+            if string == nan { return F.nan }
+        }
+        throw createTypeMismatchError(
+            type: F.self,
+            for: buildElementPath(additionalKey: additionalKey, additionalIndex: additionalIndex, elementIndex: elementIndex),
+            value: value
+        )
+    }
+
+    @inline(never)
+    private func throwIntegerError<I: FixedWidthInteger>(
+        _ jsonValue: JSON,
+        expectedType: I.Type,
+        additionalKey: (some CodingKey)?,
+        additionalIndex: Int?,
+        elementIndex: Int?
+    ) -> DecodingError {
+        guard jsonValue.isNumber else {
+            return createTypeMismatchError(
+                type: I.self,
+                for: buildElementPath(additionalKey: additionalKey, additionalIndex: additionalIndex, elementIndex: elementIndex),
+                value: jsonValue
+            )
+        }
+        return DecodingError.dataCorrupted(.init(
+            codingPath: codingPath,
+            debugDescription: "Number \(jsonValue.numberValue) is not representable in Swift."
+        ))
+    }
+
+    // MARK: - Special Foundation Types
+
+    private func unboxDate<K: CodingKey>(from value: JSON, additionalKey: K? = nil) throws -> Date {
+        try checkNotNull(value, expectedType: Date.self, additionalKey: additionalKey)
+        switch state.pointee.options.dateDecodingStrategy {
+        case .deferredToDate:
+            let savedIterTop = state.pointee.iterTop
+            if let key = additionalKey { state.pointee.pushKey(key) }
+            defer {
+                if additionalKey != nil { state.pointee.popPath() }
+                state.pointee.iterTop = savedIterTop
+            }
+            return try Date(from: _JSONDecoder(state: state, valuePtr: value.pointer))
         case .secondsSince1970:
-            let double = try unboxDouble(from: value, for: codingPathNode, additionalKey)
+            let double = try unboxDouble(from: value, additionalKey: additionalKey)
             return Date(timeIntervalSince1970: double)
         case .millisecondsSince1970:
-            let double = try unboxDouble(from: value, for: codingPathNode, additionalKey)
+            let double = try unboxDouble(from: value, additionalKey: additionalKey)
             return Date(timeIntervalSince1970: double / 1000.0)
         case .iso8601:
-            let string = try unboxString(from: value, for: codingPathNode, additionalKey)
-            guard let date = _iso8601Formatter.date(from: string) else {
-                throw DecodingError.dataCorrupted(.init(
-                    codingPath: codingPathNode.path(byAppending: additionalKey),
-                    debugDescription: "Expected date string to be ISO8601-formatted."
-                ))
+            if let cStr = yyjson_get_str(value.pointer) {
+                let len = yyjson_get_len(value.pointer)
+                if !state.pointee.json5 || memchr(cStr, 0, len) == nil {
+                    let bytes = UnsafeRawPointer(cStr).assumingMemoryBound(to: UInt8.self)
+                    if let fastDate = _parseFastISO8601(bytes, count: len) {
+                        return fastDate
+                    }
+                    let string = String(decoding: UnsafeBufferPointer(start: bytes, count: len), as: UTF8.self)
+                    if let date = _iso8601Formatter.date(from: string) {
+                        return date
+                    }
+                    throw DecodingError.dataCorrupted(.init(
+                        codingPath: state.pointee.buildCodingPath(appending: additionalKey),
+                        debugDescription: "Expected date string to be ISO8601-formatted."
+                    ))
+                }
             }
-            return date
+            throw createTypeMismatchError(
+                type: String.self,
+                for: state.pointee.buildCodingPath(appending: additionalKey),
+                value: value
+            )
         #if !os(Linux)
         case .formatted(let formatter):
-            let string = try unboxString(from: value, for: codingPathNode, additionalKey)
+            let string = try unboxString(from: value, additionalKey: additionalKey)
             guard let date = formatter.date(from: string) else {
                 throw DecodingError.dataCorrupted(.init(
-                    codingPath: codingPathNode.path(byAppending: additionalKey),
+                    codingPath: state.pointee.buildCodingPath(appending: additionalKey),
                     debugDescription: "Date string does not match format expected by formatter."
                 ))
             }
             return date
         #endif
         case .custom(let closure):
-            return try with(value: value, path: codingPathNode.appending(additionalKey)) {
-                try closure(self)
+            let savedIterTop = state.pointee.iterTop
+            if let key = additionalKey { state.pointee.pushKey(key) }
+            defer {
+                if additionalKey != nil { state.pointee.popPath() }
+                state.pointee.iterTop = savedIterTop
             }
+            return try closure(_JSONDecoder(state: state, valuePtr: value.pointer))
         @unknown default:
             fatalError()
         }
     }
-    
-    private func unboxData<K: CodingKey>(from value: JSON, for codingPathNode: CodingPathNode, _ additionalKey: K? = nil) throws -> Data {
-        try checkNotNull(value, expectedType: Data.self, for: codingPathNode, additionalKey)
-        
-        switch options.dataDecodingStrategy {
+
+    private func unboxData<K: CodingKey>(from value: JSON, additionalKey: K? = nil) throws -> Data {
+        try checkNotNull(value, expectedType: Data.self, additionalKey: additionalKey)
+        switch state.pointee.options.dataDecodingStrategy {
         case .deferredToData:
-            return try with(value: value, path: codingPathNode.appending(additionalKey)) {
-                try Data(from: self)
+            let savedIterTop = state.pointee.iterTop
+            if let key = additionalKey { state.pointee.pushKey(key) }
+            defer {
+                if additionalKey != nil { state.pointee.popPath() }
+                state.pointee.iterTop = savedIterTop
             }
+            return try Data(from: _JSONDecoder(state: state, valuePtr: value.pointer))
         case .base64:
-            let string = try unboxString(from: value, for: codingPathNode, additionalKey)
+            let string = try unboxString(from: value, additionalKey: additionalKey)
             guard let data = Data(base64Encoded: string) else {
                 throw DecodingError.dataCorrupted(.init(
-                    codingPath: codingPathNode.path(byAppending: additionalKey),
+                    codingPath: state.pointee.buildCodingPath(appending: additionalKey),
                     debugDescription: "Encountered Data is not valid Base64."
                 ))
             }
             return data
         case .custom(let closure):
-            return try with(value: value, path: codingPathNode.appending(additionalKey)) {
-                try closure(self)
+            let savedIterTop = state.pointee.iterTop
+            if let key = additionalKey { state.pointee.pushKey(key) }
+            defer {
+                if additionalKey != nil { state.pointee.popPath() }
+                state.pointee.iterTop = savedIterTop
             }
+            return try closure(_JSONDecoder(state: state, valuePtr: value.pointer))
         @unknown default:
             fatalError()
         }
     }
 
-    private func unboxURL<K: CodingKey>(from value: JSON, for codingPathNode: CodingPathNode, _ additionalKey: K? = nil) throws -> URL {
-        try checkNotNull(value, expectedType: URL.self, for: codingPathNode, additionalKey)
-        
-        let string = try unboxString(from: value, for: codingPathNode, additionalKey)
+    private func unboxURL<K: CodingKey>(from value: JSON, additionalKey: K? = nil) throws -> URL {
+        try checkNotNull(value, expectedType: URL.self, additionalKey: additionalKey)
+        let string = try unboxString(from: value, additionalKey: additionalKey)
         guard let url = URL(string: string) else {
             throw DecodingError.dataCorrupted(.init(
-                codingPath: codingPathNode.path(byAppending: additionalKey),
+                codingPath: state.pointee.buildCodingPath(appending: additionalKey),
                 debugDescription: "Invalid URL string."
             ))
         }
         return url
     }
-    
-    private func unboxDecimal<K: CodingKey>(from value: JSON, for codingPathNode: CodingPathNode, _ additionalKey: K? = nil) throws -> Decimal {
-        try checkNotNull(value, expectedType: Decimal.self, for: codingPathNode, additionalKey)
-        guard let rawString = value.rawString, let decimal = Decimal(string: rawString) else {
-            throw createTypeMismatchError(type: Decimal.self, for: codingPathNode.path(byAppending: additionalKey), value: value)
+
+    private func unboxDecimal<K: CodingKey>(from value: JSON, additionalKey: K? = nil) throws -> Decimal {
+        try checkNotNull(value, expectedType: Decimal.self, additionalKey: additionalKey)
+        if let rawString = value.rawString, let decimal = Decimal(string: rawString) {
+            return decimal
         }
-        return decimal
+        if yyjson_is_sint(value.pointer) {
+            return Decimal(unsafe_yyjson_get_sint(value.pointer))
+        }
+        if yyjson_is_uint(value.pointer) {
+            return Decimal(unsafe_yyjson_get_uint(value.pointer))
+        }
+        if yyjson_is_real(value.pointer) {
+            // Reparse the document with YYJSON_READ_NUMBER_AS_RAW to preserve exact base-10 Decimal digits.
+            if state.pointee.canReparseRaw {
+                throw _DecoderFallbackError.needsRawNumbers
+            }
+            return Decimal(unsafe_yyjson_get_real(value.pointer))
+        }
+        throw createTypeMismatchError(
+            type: Decimal.self,
+            for: state.pointee.buildCodingPath(appending: additionalKey),
+            value: value
+        )
     }
-    
+
     private func unboxDictionary<T: Decodable, K: CodingKey>(
         from value: JSON,
         as dictType: StringDecodableDictionary.Type,
-        for codingPathNode: CodingPathNode,
-        _ additionalKey: K? = nil
+        additionalKey: K? = nil
     ) throws -> T {
-        try checkNotNull(value, expectedType: [String: Any].self, for: codingPathNode, additionalKey)
-        
+        try checkNotNull(value, expectedType: [String: Any].self, additionalKey: additionalKey)
         guard value.isObject else {
             throw DecodingError.typeMismatch([String: Any].self, .init(
-                codingPath: codingPathNode.path(byAppending: additionalKey),
+                codingPath: state.pointee.buildCodingPath(appending: additionalKey),
                 debugDescription: "Expected to decode \([String: Any].self) but found \(value.debugDataTypeDescription) instead."
             ))
         }
-        
+
         var result = [String: Any]()
-        
         let objSize = yyjson_obj_size(value.pointer)
         result.reserveCapacity(Int(objSize))
-        
+
         var iter = yyjson_obj_iter()
         guard yyjson_obj_iter_init(value.pointer, &iter) else {
             throw DecodingError.dataCorrupted(.init(
-                codingPath: codingPathNode.path(byAppending: additionalKey),
+                codingPath: state.pointee.buildCodingPath(appending: additionalKey),
                 debugDescription: "Failed to initialize object iterator."
             ))
         }
-        
+
         let valueType = dictType.elementType
-        let dictCodingPathNode = codingPathNode.appending(additionalKey)
-        
+        if let key = additionalKey { state.pointee.pushKey(key) }
+        defer { if additionalKey != nil { state.pointee.popPath() } }
+
         while let keyPtr = yyjson_obj_iter_next(&iter) {
             guard let keyCString = yyjson_get_str(keyPtr) else {
                 throw DecodingError.dataCorrupted(.init(
-                    codingPath: codingPathNode.path(byAppending: additionalKey),
+                    codingPath: state.pointee.buildCodingPath(),
                     debugDescription: "Object key is not a valid string."
                 ))
             }
-            let key = String(cString: keyCString)
-            
-            guard let valuePtr = yyjson_obj_iter_get_val(keyPtr) else {
+            let keyLen = yyjson_get_len(keyPtr)
+            let key = String(
+                decoding: UnsafeBufferPointer(
+                    start: UnsafeRawPointer(keyCString).assumingMemoryBound(to: UInt8.self),
+                    count: keyLen
+                ),
+                as: UTF8.self
+            )
+            guard let valPtr = yyjson_obj_iter_get_val(keyPtr) else {
                 throw DecodingError.dataCorrupted(.init(
-                    codingPath: codingPathNode.path(byAppending: additionalKey),
+                    codingPath: state.pointee.buildCodingPath(),
                     debugDescription: "Failed to get value for key '\(key)'."
                 ))
             }
-            let elementValue = JSON(pointer: valuePtr)
-            
-            let decodedValue = try unbox(elementValue, as: valueType, for: dictCodingPathNode, _CodingKey(stringValue: key))
+            let decodedValue = try unbox(JSON(pointer: valPtr), as: valueType, additionalKey: _CodingKey(stringValue: key))
             result[key]._setIfNil(to: decodedValue)
         }
-        
         return result as! T
     }
-    
-    private func unboxArray<T: Decodable, K: CodingKey>(
-        from value: JSON,
-        as arrayType: [T].Type,
-        for codingPathNode: CodingPathNode,
-        _ additionalKey: K? = nil
-    ) throws -> [T] {
-        try checkNotNull(value, expectedType: [T].self, for: codingPathNode, additionalKey)
-        
-        guard value.isArray else {
+
+    // MARK: - Primitive Unboxers
+
+    @inline(__always)
+    func unboxString<K: CodingKey>(from value: JSON, additionalKey: K? = nil) throws -> String {
+        try checkNotNull(value, expectedType: String.self, additionalKey: additionalKey)
+        guard let string = state.pointee.json5 ? value.stringWhenJSON5 : value.string else {
             throw createTypeMismatchError(
-                type: [T].self,
-                for: codingPathNode.path(byAppending: additionalKey),
+                type: String.self,
+                for: state.pointee.buildCodingPath(appending: additionalKey),
                 value: value
             )
-        }
-        
-        let arraySize = yyjson_arr_size(value.pointer)
-        let arrayCodingPathNode = codingPathNode.appending(additionalKey)
-        
-        var result: [T] = []
-        result.reserveCapacity(arraySize)
-        
-        var iter = yyjson_arr_iter()
-        guard yyjson_arr_iter_init(value.pointer, &iter) else {
-            if arraySize == 0 {
-                return result
-            }
-            throw DecodingError.dataCorrupted(.init(
-                codingPath: codingPathNode.path(byAppending: additionalKey),
-                debugDescription: "Failed to initialize array iterator."
-            ))
-        }
-        var index = 0
-        
-        while let elementPtr = yyjson_arr_iter_next(&iter) {
-            let elementValue = JSON(pointer: elementPtr)
-            let indexKey = _CodingKey(index: index)
-            
-            let decodedValue: T
-            
-            if T.self == String.self {
-                guard let string = options.json5 ? elementValue.stringWhenJSON5 : elementValue.string else {
-                    throw createTypeMismatchError(type: String.self, for: codingPathNode.path(byAppending: additionalKey), value: elementValue)
-                }
-                decodedValue = string as! T
-            } else if T.self == Double.self {
-                decodedValue = try unboxFloatingPoint(from: elementValue, as: Double.self, for: arrayCodingPathNode, indexKey) as! T
-            } else if T.self == Float.self {
-                decodedValue = try unboxFloatingPoint(from: elementValue, as: Float.self, for: arrayCodingPathNode, indexKey) as! T
-            } else if T.self == Int.self {
-                let intValue: Int = try unboxInteger(elementValue, for: arrayCodingPathNode, indexKey)
-                decodedValue = intValue as! T
-            } else if T.self == Int8.self {
-                let intValue: Int8 = try unboxInteger(elementValue, for: arrayCodingPathNode, indexKey)
-                decodedValue = intValue as! T
-            } else if T.self == Int16.self {
-                let intValue: Int16 = try unboxInteger(elementValue, for: arrayCodingPathNode, indexKey)
-                decodedValue = intValue as! T
-            } else if T.self == Int32.self {
-                let intValue: Int32 = try unboxInteger(elementValue, for: arrayCodingPathNode, indexKey)
-                decodedValue = intValue as! T
-            } else if T.self == Int64.self {
-                let intValue: Int64 = try unboxInteger(elementValue, for: arrayCodingPathNode, indexKey)
-                decodedValue = intValue as! T
-            } else if T.self == UInt.self {
-                let intValue: UInt = try unboxInteger(elementValue, for: arrayCodingPathNode, indexKey)
-                decodedValue = intValue as! T
-            } else if T.self == UInt8.self {
-                let intValue: UInt8 = try unboxInteger(elementValue, for: arrayCodingPathNode, indexKey)
-                decodedValue = intValue as! T
-            } else if T.self == UInt16.self {
-                let intValue: UInt16 = try unboxInteger(elementValue, for: arrayCodingPathNode, indexKey)
-                decodedValue = intValue as! T
-            } else if T.self == UInt32.self {
-                let intValue: UInt32 = try unboxInteger(elementValue, for: arrayCodingPathNode, indexKey)
-                decodedValue = intValue as! T
-            } else if T.self == UInt64.self {
-                let intValue: UInt64 = try unboxInteger(elementValue, for: arrayCodingPathNode, indexKey)
-                decodedValue = intValue as! T
-            } else {
-                decodedValue = try unbox(elementValue, as: T.self, for: arrayCodingPathNode, indexKey)
-            }
-            
-            result.append(decodedValue)
-            index += 1
-        }
-        
-        return result
-    }
-    
-    
-    func unboxString<K: CodingKey>(from value: JSON, for codingPathNode: CodingPathNode, _ additionalKey: K? = nil) throws -> String {
-        try checkNotNull(value, expectedType: String.self, for: codingPathNode, additionalKey)
-        
-        guard let string = options.json5 ? value.stringWhenJSON5 : value.string else {
-            throw createTypeMismatchError(type: String.self, for: codingPathNode.path(byAppending: additionalKey), value: value)
         }
         return string
     }
 
-    func unboxDouble<K: CodingKey>(from value: JSON, for codingPathNode: CodingPathNode, _ additionalKey: K? = nil) throws -> Double {
-        try checkNotNull(value, expectedType: Double.self, for: codingPathNode, additionalKey)
-        
-        return try unboxFloatingPoint(from: value, as: Double.self, for: codingPathNode, additionalKey)
+    @inline(__always)
+    func unboxDouble<K: CodingKey>(from value: JSON, additionalKey: K? = nil) throws -> Double {
+        try checkNotNull(value, expectedType: Double.self, additionalKey: additionalKey)
+        return try unboxFloatingPoint(from: value, as: Double.self, additionalKey: additionalKey)
     }
-    
-    func unboxFloatingPoint<F: BinaryFloatingPoint>(
+
+    @inline(__always)
+    func unboxFloatingPoint<F: BinaryFloatingPoint & LosslessStringConvertible>(
         from value: JSON,
         as type: F.Type,
-        for codingPathNode: CodingPathNode,
-        _ additionalKey: (some CodingKey)? = nil
-    ) throws -> F where F: LosslessStringConvertible {
-        if let numberValue = value.number {
-            
-            guard numberValue.isFinite || options.json5 else {
-                throw DecodingError.dataCorrupted(.init(
-                    codingPath: codingPath,
-                    debugDescription: "Number \(value.debugDataTypeDescription) is not representable in Swift."
-                ))
+        additionalKey: (some CodingKey)? = nil
+    ) throws -> F {
+        if yyjson_is_real(value.pointer) {
+            let v = unsafe_yyjson_get_real(value.pointer)
+            if _fastPath(v.isFinite || state.pointee.json5) {
+                return F(v)
             }
-
-            let floatValue = F(numberValue)
-            return floatValue
+            throw throwNonFiniteError(value)
         }
-
-        // Try to decode from a string, for non-conforming float strategy.
-        if case .convertFromString(let posInf, let negInf, let nan) = options.nonConformingFloatDecodingStrategy,
-           let string = options.json5 ? value.stringWhenJSON5 : value.string {
-            if string == posInf {
-                return F.infinity
-            }
-            if string == negInf {
-                return -F.infinity
-            }
-            if string == nan {
-                return F.nan
-            }
+        if yyjson_is_sint(value.pointer) {
+            return F(unsafe_yyjson_get_sint(value.pointer))
         }
-        
-        throw self.createTypeMismatchError(type: F.self, for: codingPathNode.path(byAppending: additionalKey), value: value)
+        if yyjson_is_uint(value.pointer) {
+            return F(unsafe_yyjson_get_uint(value.pointer))
+        }
+        return try unboxFloatingPointSlow(from: value, as: type, additionalKey: additionalKey, additionalIndex: nil, elementIndex: nil)
     }
-    
+
     @inline(__always)
-    private func unboxInteger<T: FixedWidthInteger>(
-        _ jsonValue: JSON,
-        for codingPathNode: CodingPathNode,
-        _ additionalKey: (some CodingKey)? = nil
-    ) throws -> T {
-        guard let int: T =  jsonValue.integer() else {
-            guard jsonValue.isNumber else {
-                throw createTypeMismatchError(
-                    type: T.self,
-                    for: codingPathNode.path(byAppending: additionalKey),
-                    value: jsonValue
-                )
+    func unboxFloatingPointWithIndex<F: BinaryFloatingPoint & LosslessStringConvertible>(
+        from value: JSON,
+        as type: F.Type,
+        index: Int
+    ) throws -> F {
+        if yyjson_is_real(value.pointer) {
+            let v = unsafe_yyjson_get_real(value.pointer)
+            if _fastPath(v.isFinite || state.pointee.json5) {
+                return F(v)
             }
-            throw DecodingError.dataCorrupted(.init(
-                codingPath: codingPath,
-                debugDescription: "Number \(jsonValue.numberValue) is not representable in Swift."
-            ))
+            throw throwNonFiniteError(value)
         }
-        return int
+        if yyjson_is_sint(value.pointer) {
+            return F(unsafe_yyjson_get_sint(value.pointer))
+        }
+        if yyjson_is_uint(value.pointer) {
+            return F(unsafe_yyjson_get_uint(value.pointer))
+        }
+        return try unboxFloatingPointSlow(from: value, as: type, additionalKey: _CodingKey?.none, additionalIndex: index, elementIndex: nil)
     }
 }
 
 // MARK: - SingleValueDecodingContainer
 
-extension JSONDecoderImpl: SingleValueDecodingContainer {
+extension _JSONDecoder: SingleValueDecodingContainer {
+    @inline(__always)
     func decodeNil() -> Bool {
-        return topValue.isNull
+        return yyjson_is_null(valuePtr)
     }
 
+    @inline(__always)
     func decode(_: Bool.Type) throws -> Bool {
-        guard let bool = topValue.bool else {
+        guard yyjson_is_bool(valuePtr) else {
             throw createTypeMismatchError(type: Bool.self, for: codingPath, value: topValue)
         }
-        return bool
+        return unsafe_yyjson_get_bool(valuePtr)
     }
 
+    @inline(__always)
     func decode(_: String.Type) throws -> String {
-        guard let string = options.json5 ? topValue.stringWhenJSON5 : topValue.string else {
+        guard let string = state.pointee.json5 ? topValue.stringWhenJSON5 : topValue.string else {
             throw createTypeMismatchError(type: String.self, for: codingPath, value: topValue)
         }
         return string
     }
 
+    @inline(__always)
     func decode(_: Double.Type) throws -> Double {
-        try unboxFloatingPoint(from: topValue, as: Double.self, for: codingPathNode, _CodingKey?.none)
+        try unboxFloatingPoint(from: topValue, as: Double.self, additionalKey: _CodingKey?.none)
     }
 
+    @inline(__always)
     func decode(_: Float.Type) throws -> Float {
-        try unboxFloatingPoint(from: topValue, as: Float.self, for: codingPathNode, _CodingKey?.none)
+        try unboxFloatingPoint(from: topValue, as: Float.self, additionalKey: _CodingKey?.none)
     }
 
-    func decode(_: Int.Type) throws -> Int {
-        try decodeInteger()
-    }
+    @inline(__always) func decode(_: Int.Type) throws -> Int { try decodeInteger() }
+    @inline(__always) func decode(_: Int8.Type) throws -> Int8 { try decodeInteger() }
+    @inline(__always) func decode(_: Int16.Type) throws -> Int16 { try decodeInteger() }
+    @inline(__always) func decode(_: Int32.Type) throws -> Int32 { try decodeInteger() }
+    @inline(__always) func decode(_: Int64.Type) throws -> Int64 { try decodeInteger() }
 
-    func decode(_: Int8.Type) throws -> Int8 {
-        try decodeInteger()
-    }
-
-    func decode(_: Int16.Type) throws -> Int16 {
-        try decodeInteger()
-    }
-
-    func decode(_: Int32.Type) throws -> Int32 {
-        try decodeInteger()
-    }
-
-    func decode(_: Int64.Type) throws -> Int64 {
-        try decodeInteger()
-    }
-  
     @available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, macCatalyst 18.0, visionOS 2.0, *)
-    func decode(_: Int128.Type) throws -> Int128 {
-        try decodeInteger()
-    }
+    @inline(__always) func decode(_: Int128.Type) throws -> Int128 { try decodeInteger() }
 
-    func decode(_: UInt.Type) throws -> UInt {
-        try decodeInteger()
-    }
+    @inline(__always) func decode(_: UInt.Type) throws -> UInt { try decodeInteger() }
+    @inline(__always) func decode(_: UInt8.Type) throws -> UInt8 { try decodeInteger() }
+    @inline(__always) func decode(_: UInt16.Type) throws -> UInt16 { try decodeInteger() }
+    @inline(__always) func decode(_: UInt32.Type) throws -> UInt32 { try decodeInteger() }
+    @inline(__always) func decode(_: UInt64.Type) throws -> UInt64 { try decodeInteger() }
 
-    func decode(_: UInt8.Type) throws -> UInt8 {
-        try decodeInteger()
-    }
-
-    func decode(_: UInt16.Type) throws -> UInt16 {
-        try decodeInteger()
-    }
-
-    func decode(_: UInt32.Type) throws -> UInt32 {
-        try decodeInteger()
-    }
-
-    func decode(_: UInt64.Type) throws -> UInt64 {
-        try decodeInteger()
-    }
-    
     @available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, macCatalyst 18.0, visionOS 2.0, *)
-    func decode(_: UInt128.Type) throws -> UInt128 {
-        try decodeInteger()
-    }
+    @inline(__always) func decode(_: UInt128.Type) throws -> UInt128 { try decodeInteger() }
 
+    @inline(__always)
     func decode<T: Decodable>(_ type: T.Type) throws -> T {
-        return try unbox(topValue, as: type, for: codingPathNode, _CodingKey?.none)
+        return try unbox(topValue, as: type, additionalKey: _CodingKey?.none)
     }
-    
+
     @inline(__always)
     private func decodeInteger<T: FixedWidthInteger>() throws -> T {
-        guard let int: T =  topValue.integer() else {
-            guard topValue.isNumber else {
-                throw createTypeMismatchError(type: T.self, for: codingPath, value: topValue)
-            }
-            throw DecodingError.dataCorrupted(.init(
-                codingPath: codingPath,
-                debugDescription: "Number \(topValue.numberValue) is not representable in Swift."
-            ))
+        if let int: T = topValue.integer() {
+            return int
         }
-        return int
+        throw throwSingleValueIntegerError(T.self)
+    }
+
+    @inline(never)
+    private func throwSingleValueIntegerError<T: FixedWidthInteger>(_ type: T.Type) -> DecodingError {
+        guard topValue.isNumber else {
+            return createTypeMismatchError(type: T.self, for: codingPath, value: topValue)
+        }
+        return DecodingError.dataCorrupted(.init(
+            codingPath: codingPath,
+            debugDescription: "Number \(topValue.numberValue) is not representable in Swift."
+        ))
     }
 }
 
-// MARK: - KeyedDecodingContainerProtocol
+// MARK: - DefaultKeyedDecodingContainer (24-byte struct, zero class allocation, sequential yyjson iterator)
 
-private final class DefaultKeyedDecodingContainer<K: CodingKey>: KeyedDecodingContainerProtocol {
+private struct DefaultKeyedDecodingContainer<K: CodingKey>: KeyedDecodingContainerProtocol {
     typealias Key = K
 
-    let impl: JSONDecoderImpl
-    let codingPathNode: CodingPathNode
-    let valuePointer: UnsafeMutablePointer<yyjson_val>?
-    
-    private lazy var keyValues: [String: JSON] = {
-        var result: [String: JSON] = [:]
-        var iter = yyjson_obj_iter()
-        
-        guard yyjson_obj_iter_init(valuePointer, &iter) else {
-            return [:]
-        }
-        result.reserveCapacity(Int(yyjson_obj_size(valuePointer)))
-        
-        while let keyPtr = yyjson_obj_iter_next(&iter) {
-            if let keyCString = yyjson_get_str(keyPtr), let valuePtr = yyjson_obj_iter_get_val(keyPtr) {
-                let jsonKey = String(cString: keyCString)
-                result[jsonKey]._setIfNil(to: JSON(pointer: valuePtr))
-            }
-        }
-        return result
-    }()
+    let state: UnsafeMutablePointer<_DecoderState>
+    let objectPtr: UnsafeMutablePointer<yyjson_val>?
+    let iterPtr: UnsafeMutablePointer<yyjson_obj_iter>?
 
-    init(impl: JSONDecoderImpl, codingPathNode: CodingPathNode) throws {
-        self.impl = impl
-        self.codingPathNode = codingPathNode
-        self.valuePointer = impl.topValue.pointer
-    }
-
-    var codingPath : [CodingKey] {
-        impl.codingPath
+    var codingPath: [CodingKey] {
+        state.pointee.buildCodingPath()
     }
 
     var allKeys: [K] {
-        return keyValues.keys.compactMap { K(stringValue: $0) }
+        var result: [K] = []
+        var iter = yyjson_obj_iter()
+        guard yyjson_obj_iter_init(objectPtr, &iter) else { return result }
+        let objSize = Int(yyjson_obj_size(objectPtr))
+        result.reserveCapacity(objSize)
+        var seen = Set<String>()
+        seen.reserveCapacity(objSize)
+        while let keyPtr = yyjson_obj_iter_next(&iter) {
+            if let keyCStr = yyjson_get_str(keyPtr) {
+                let len = yyjson_get_len(keyPtr)
+                let keyStr = String(
+                    decoding: UnsafeBufferPointer(
+                        start: UnsafeRawPointer(keyCStr).assumingMemoryBound(to: UInt8.self),
+                        count: len
+                    ),
+                    as: UTF8.self
+                )
+                if seen.insert(keyStr).inserted, let k = K(stringValue: keyStr) {
+                    result.append(k)
+                }
+            }
+        }
+        return result
     }
 
+    @inline(__always)
     func contains(_ key: K) -> Bool {
-        return keyValues[key.stringValue] != nil
+        var str = key.stringValue
+        return str.withUTF8 { buf in
+            if let base = buf.baseAddress {
+                return yyjson_obj_getn(objectPtr, base, buf.count) != nil
+            }
+            return yyjson_obj_getn(objectPtr, "", 0) != nil
+        }
     }
 
+    @inline(__always)
     func decodeNil(forKey key: K) throws -> Bool {
-        return try getValue(forKey: key).isNull
+        var str = key.stringValue
+        guard let valPtr = str.withUTF8({ buf -> UnsafeMutablePointer<yyjson_val>? in
+            if let base = buf.baseAddress {
+                return yyjson_obj_getn(objectPtr, base, buf.count)
+            }
+            return yyjson_obj_getn(objectPtr, "", 0)
+        }) else {
+            throw throwKeyNotFound(key)
+        }
+        return yyjson_is_null(valPtr)
     }
 
+    @inline(__always)
     func decode(_ type: Bool.Type, forKey key: K) throws -> Bool {
-        let jsonValue = try getValue(forKey: key)
-        guard let bool = jsonValue.bool else {
-            throw createTypeMismatchError(type: Bool.self, forKey: key, value: jsonValue)
+        let valPtr = try getValuePtr(forKey: key)
+        guard yyjson_is_bool(valPtr) else {
+            throw createTypeMismatchError(type: Bool.self, forKey: key, value: JSON(pointer: valPtr))
         }
-        return bool
+        return unsafe_yyjson_get_bool(valPtr)
     }
 
+    @inline(__always)
     func decodeIfPresent(_ type: Bool.Type, forKey key: K) throws -> Bool? {
-        guard let jsonValue = getValueIfPresent(forKey: key), !jsonValue.isNull else {
+        guard let valPtr = getValuePtrIfPresent(forKey: key), !yyjson_is_null(valPtr) else {
             return nil
         }
-        guard let bool = jsonValue.bool else {
-            throw createTypeMismatchError(type: Bool.self, forKey: key, value: jsonValue)
+        guard yyjson_is_bool(valPtr) else {
+            throw createTypeMismatchError(type: Bool.self, forKey: key, value: JSON(pointer: valPtr))
         }
-        return bool
+        return unsafe_yyjson_get_bool(valPtr)
     }
 
+    @inline(__always)
     func decode(_ type: String.Type, forKey key: K) throws -> String {
-        let jsonValue = try getValue(forKey: key)
-        guard let string = impl.options.json5 ? jsonValue.stringWhenJSON5 : jsonValue.string else {
+        let valPtr = try getValuePtr(forKey: key)
+        let jsonValue = JSON(pointer: valPtr)
+        guard let string = state.pointee.json5 ? jsonValue.stringWhenJSON5 : jsonValue.string else {
             throw createTypeMismatchError(type: String.self, forKey: key, value: jsonValue)
         }
         return string
     }
 
+    @inline(__always)
     func decodeIfPresent(_ type: String.Type, forKey key: K) throws -> String? {
-        guard let jsonValue = getValueIfPresent(forKey: key), !jsonValue.isNull else {
+        guard let valPtr = getValuePtrIfPresent(forKey: key), !yyjson_is_null(valPtr) else {
             return nil
         }
-        guard let string = impl.options.json5 ? jsonValue.stringWhenJSON5 : jsonValue.string else {
+        let jsonValue = JSON(pointer: valPtr)
+        guard let string = state.pointee.json5 ? jsonValue.stringWhenJSON5 : jsonValue.string else {
             throw createTypeMismatchError(type: String.self, forKey: key, value: jsonValue)
         }
         return string
     }
 
+    @inline(__always)
     func decode(_: Double.Type, forKey key: K) throws -> Double {
-        let jsonValue = try getValue(forKey: key)
-        return try impl.unboxFloatingPoint(from: jsonValue, as: Double.self, for: codingPathNode, key)
+        let valPtr = try getValuePtr(forKey: key)
+        return try _JSONDecoder(state: state, valuePtr: objectPtr)
+            .unboxFloatingPoint(from: JSON(pointer: valPtr), as: Double.self, additionalKey: key)
     }
 
+    @inline(__always)
     func decodeIfPresent(_: Double.Type, forKey key: K) throws -> Double? {
-        guard let jsonValue = getValueIfPresent(forKey: key), !jsonValue.isNull else {
+        guard let valPtr = getValuePtrIfPresent(forKey: key), !yyjson_is_null(valPtr) else {
             return nil
         }
-        return try impl.unboxFloatingPoint(from: jsonValue, as: Double.self, for: codingPathNode, key)
+        return try _JSONDecoder(state: state, valuePtr: objectPtr)
+            .unboxFloatingPoint(from: JSON(pointer: valPtr), as: Double.self, additionalKey: key)
     }
 
+    @inline(__always)
     func decode(_: Float.Type, forKey key: K) throws -> Float {
-        let jsonValue = try getValue(forKey: key)
-        return try impl.unboxFloatingPoint(from: jsonValue, as: Float.self, for: codingPathNode, key)
+        let valPtr = try getValuePtr(forKey: key)
+        return try _JSONDecoder(state: state, valuePtr: objectPtr)
+            .unboxFloatingPoint(from: JSON(pointer: valPtr), as: Float.self, additionalKey: key)
     }
 
+    @inline(__always)
     func decodeIfPresent(_ type: Float.Type, forKey key: K) throws -> Float? {
-        guard let jsonValue = getValueIfPresent(forKey: key), !jsonValue.isNull else {
+        guard let valPtr = getValuePtrIfPresent(forKey: key), !yyjson_is_null(valPtr) else {
             return nil
         }
-        return try impl.unboxFloatingPoint(from: jsonValue, as: Float.self, for: codingPathNode, key)
-    }
-    
-    func decode(_: Int.Type, forKey key: K) throws -> Int {
-        let jsonValue = try getValue(forKey: key)
-        return try decodeInteger(jsonValue, forKey: key)
+        return try _JSONDecoder(state: state, valuePtr: objectPtr)
+            .unboxFloatingPoint(from: JSON(pointer: valPtr), as: Float.self, additionalKey: key)
     }
 
-    func decodeIfPresent(_: Int.Type, forKey key: K) throws -> Int? {
-        guard let jsonValue = getValueIfPresent(forKey: key) else {
-            return nil
-        }
-        return try decodeIntegerIfPresent(jsonValue, forKey: key)
+    @inline(__always) func decode(_: Int.Type, forKey key: K) throws -> Int { try decodeInteger(try getValuePtr(forKey: key), forKey: key) }
+    @inline(__always) func decodeIfPresent(_: Int.Type, forKey key: K) throws -> Int? {
+        guard let valPtr = getValuePtrIfPresent(forKey: key) else { return nil }
+        return try decodeIntegerIfPresent(valPtr, forKey: key)
     }
-
-    func decode(_: Int8.Type, forKey key: K) throws -> Int8 {
-        let jsonValue = try getValue(forKey: key)
-        return try decodeInteger(jsonValue, forKey: key)
+    @inline(__always) func decode(_: Int8.Type, forKey key: K) throws -> Int8 { try decodeInteger(try getValuePtr(forKey: key), forKey: key) }
+    @inline(__always) func decodeIfPresent(_: Int8.Type, forKey key: K) throws -> Int8? {
+        guard let valPtr = getValuePtrIfPresent(forKey: key) else { return nil }
+        return try decodeIntegerIfPresent(valPtr, forKey: key)
     }
-
-    func decodeIfPresent(_: Int8.Type, forKey key: K) throws -> Int8? {
-        guard let jsonValue = getValueIfPresent(forKey: key) else {
-            return nil
-        }
-        return try decodeIntegerIfPresent(jsonValue, forKey: key)
+    @inline(__always) func decode(_: Int16.Type, forKey key: K) throws -> Int16 { try decodeInteger(try getValuePtr(forKey: key), forKey: key) }
+    @inline(__always) func decodeIfPresent(_: Int16.Type, forKey key: K) throws -> Int16? {
+        guard let valPtr = getValuePtrIfPresent(forKey: key) else { return nil }
+        return try decodeIntegerIfPresent(valPtr, forKey: key)
     }
-
-    func decode(_: Int16.Type, forKey key: K) throws -> Int16 {
-        let jsonValue = try getValue(forKey: key)
-        return try decodeInteger(jsonValue, forKey: key)
+    @inline(__always) func decode(_: Int32.Type, forKey key: K) throws -> Int32 { try decodeInteger(try getValuePtr(forKey: key), forKey: key) }
+    @inline(__always) func decodeIfPresent(_: Int32.Type, forKey key: K) throws -> Int32? {
+        guard let valPtr = getValuePtrIfPresent(forKey: key) else { return nil }
+        return try decodeIntegerIfPresent(valPtr, forKey: key)
     }
-
-    func decodeIfPresent(_: Int16.Type, forKey key: K) throws -> Int16? {
-        guard let jsonValue = getValueIfPresent(forKey: key) else {
-            return nil
-        }
-        return try decodeIntegerIfPresent(jsonValue, forKey: key)
+    @inline(__always) func decode(_: Int64.Type, forKey key: K) throws -> Int64 { try decodeInteger(try getValuePtr(forKey: key), forKey: key) }
+    @inline(__always) func decodeIfPresent(_: Int64.Type, forKey key: K) throws -> Int64? {
+        guard let valPtr = getValuePtrIfPresent(forKey: key) else { return nil }
+        return try decodeIntegerIfPresent(valPtr, forKey: key)
     }
-
-    func decode(_: Int32.Type, forKey key: K) throws -> Int32 {
-        let jsonValue = try getValue(forKey: key)
-        return try decodeInteger(jsonValue, forKey: key)
-    }
-
-    func decodeIfPresent(_: Int32.Type, forKey key: K) throws -> Int32? {
-        guard let jsonValue = getValueIfPresent(forKey: key) else {
-            return nil
-        }
-        return try decodeIntegerIfPresent(jsonValue, forKey: key)
-    }
-
-    func decode(_: Int64.Type, forKey key: K) throws -> Int64 {
-        let jsonValue = try getValue(forKey: key)
-        return try decodeInteger(jsonValue, forKey: key)
-    }
-    
     @available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, macCatalyst 18.0, visionOS 2.0, *)
-    func decode(_: Int128.Type, forKey key: K) throws -> Int128 {
-        let jsonValue = try getValue(forKey: key)
-        return try decodeInteger(jsonValue, forKey: key)
-    }
-    
-    func decodeIfPresent(_: Int64.Type, forKey key: K) throws -> Int64? {
-        guard let jsonValue = getValueIfPresent(forKey: key) else {
-            return nil
-        }
-        return try decodeIntegerIfPresent(jsonValue, forKey: key)
-    }
+    @inline(__always) func decode(_: Int128.Type, forKey key: K) throws -> Int128 { try decodeInteger(try getValuePtr(forKey: key), forKey: key) }
 
-    func decode(_: UInt.Type, forKey key: K) throws -> UInt {
-        let jsonValue = try getValue(forKey: key)
-        return try decodeInteger(jsonValue, forKey: key)
+    @inline(__always) func decode(_: UInt.Type, forKey key: K) throws -> UInt { try decodeInteger(try getValuePtr(forKey: key), forKey: key) }
+    @inline(__always) func decodeIfPresent(_: UInt.Type, forKey key: K) throws -> UInt? {
+        guard let valPtr = getValuePtrIfPresent(forKey: key) else { return nil }
+        return try decodeIntegerIfPresent(valPtr, forKey: key)
     }
-
-    func decodeIfPresent(_: UInt.Type, forKey key: K) throws -> UInt? {
-        guard let jsonValue = getValueIfPresent(forKey: key) else {
-            return nil
-        }
-        return try decodeIntegerIfPresent(jsonValue, forKey: key)
+    @inline(__always) func decode(_: UInt8.Type, forKey key: K) throws -> UInt8 { try decodeInteger(try getValuePtr(forKey: key), forKey: key) }
+    @inline(__always) func decodeIfPresent(_: UInt8.Type, forKey key: K) throws -> UInt8? {
+        guard let valPtr = getValuePtrIfPresent(forKey: key) else { return nil }
+        return try decodeIntegerIfPresent(valPtr, forKey: key)
     }
-
-    func decode(_: UInt8.Type, forKey key: K) throws -> UInt8 {
-        let jsonValue = try getValue(forKey: key)
-        return try decodeInteger(jsonValue, forKey: key)
+    @inline(__always) func decode(_: UInt16.Type, forKey key: K) throws -> UInt16 { try decodeInteger(try getValuePtr(forKey: key), forKey: key) }
+    @inline(__always) func decodeIfPresent(_: UInt16.Type, forKey key: K) throws -> UInt16? {
+        guard let valPtr = getValuePtrIfPresent(forKey: key) else { return nil }
+        return try decodeIntegerIfPresent(valPtr, forKey: key)
     }
-
-    func decodeIfPresent(_: UInt8.Type, forKey key: K) throws -> UInt8? {
-        guard let jsonValue = getValueIfPresent(forKey: key) else {
-            return nil
-        }
-        return try decodeIntegerIfPresent(jsonValue, forKey: key)
+    @inline(__always) func decode(_: UInt32.Type, forKey key: K) throws -> UInt32 { try decodeInteger(try getValuePtr(forKey: key), forKey: key) }
+    @inline(__always) func decodeIfPresent(_: UInt32.Type, forKey key: K) throws -> UInt32? {
+        guard let valPtr = getValuePtrIfPresent(forKey: key) else { return nil }
+        return try decodeIntegerIfPresent(valPtr, forKey: key)
     }
-
-    func decode(_: UInt16.Type, forKey key: K) throws -> UInt16 {
-        let valuePointer = try getValue(forKey: key)
-        return try decodeInteger(valuePointer, forKey: key)
+    @inline(__always) func decode(_: UInt64.Type, forKey key: K) throws -> UInt64 { try decodeInteger(try getValuePtr(forKey: key), forKey: key) }
+    @inline(__always) func decodeIfPresent(_: UInt64.Type, forKey key: K) throws -> UInt64? {
+        guard let valPtr = getValuePtrIfPresent(forKey: key) else { return nil }
+        return try decodeIntegerIfPresent(valPtr, forKey: key)
     }
-
-    func decodeIfPresent(_: UInt16.Type, forKey key: K) throws -> UInt16? {
-        guard let jsonValue = getValueIfPresent(forKey: key) else {
-            return nil
-        }
-        return try decodeIntegerIfPresent(jsonValue, forKey: key)
-    }
-
-    func decode(_: UInt32.Type, forKey key: K) throws -> UInt32 {
-        let jsonValue = try getValue(forKey: key)
-        return try decodeInteger(jsonValue, forKey: key)
-    }
-
-    func decodeIfPresent(_: UInt32.Type, forKey key: K) throws -> UInt32? {
-        guard let jsonValue = getValueIfPresent(forKey: key) else {
-            return nil
-        }
-        return try decodeIntegerIfPresent(jsonValue, forKey: key)
-    }
-
-    func decode(_: UInt64.Type, forKey key: K) throws -> UInt64 {
-        let jsonValue = try getValue(forKey: key)
-        return try decodeInteger(jsonValue, forKey: key)
-    }
-  
     @available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, macCatalyst 18.0, visionOS 2.0, *)
-    func decode(_: UInt128.Type, forKey key: K) throws -> UInt128 {
-        let jsonValue = try getValue(forKey: key)
-        return try decodeInteger(jsonValue, forKey: key)
-    }
+    @inline(__always) func decode(_: UInt128.Type, forKey key: K) throws -> UInt128 { try decodeInteger(try getValuePtr(forKey: key), forKey: key) }
 
-    func decodeIfPresent(_: UInt64.Type, forKey key: K) throws -> UInt64? {
-        guard let jsonValue = getValueIfPresent(forKey: key) else {
-            return nil
-        }
-        return try decodeIntegerIfPresent(jsonValue, forKey: key)
-    }
-
+    @inline(__always)
     func decode<T: Decodable>(_ type: T.Type, forKey key: K) throws -> T {
-        return try impl.unbox(try getValue(forKey: key), as: type, for: codingPathNode, key)
+        let valPtr = try getValuePtr(forKey: key)
+        return try _JSONDecoder(state: state, valuePtr: objectPtr)
+            .unbox(JSON(pointer: valPtr), as: type, additionalKey: key)
     }
 
+    @inline(__always)
     func decodeIfPresent<T: Decodable>(_ type: T.Type, forKey key: K) throws -> T? {
-        guard let jsonValue = getValueIfPresent(forKey: key) else {
+        guard let valPtr = getValuePtrIfPresent(forKey: key), !yyjson_is_null(valPtr) else {
             return nil
         }
-        if jsonValue.isNull { return nil }
-        return try impl.unbox(jsonValue, as: type, for: codingPathNode, key)
+        return try _JSONDecoder(state: state, valuePtr: objectPtr)
+            .unbox(JSON(pointer: valPtr), as: type, additionalKey: key)
     }
 
     func nestedContainer<NestedKey: CodingKey>(keyedBy type: NestedKey.Type, forKey key: K) throws -> KeyedDecodingContainer<NestedKey> {
-        let value = try getValue(forKey: key)
-        return try impl.with(value: value, path: codingPathNode.appending(key)) {
-            try impl.container(keyedBy: type)
-        }
+        let valPtr = try getValuePtr(forKey: key)
+        state.pointee.pushKey(key)
+        defer { state.pointee.popPath() }
+        return try _JSONDecoder(state: state, valuePtr: valPtr).container(keyedBy: type)
     }
 
     func nestedUnkeyedContainer(forKey key: K) throws -> UnkeyedDecodingContainer {
-        let value = try getValue(forKey: key)
-        return try impl.with(value: value, path: codingPathNode.appending(key)) {
-            try impl.unkeyedContainer()
-        }
+        let valPtr = try getValuePtr(forKey: key)
+        state.pointee.pushKey(key)
+        defer { state.pointee.popPath() }
+        return try _JSONDecoder(state: state, valuePtr: valPtr).unkeyedContainer()
     }
 
     func superDecoder() throws -> Decoder {
@@ -915,116 +1538,161 @@ private final class DefaultKeyedDecodingContainer<K: CodingKey>: KeyedDecodingCo
         return decoderForKeyNoThrow(key)
     }
 
-    private func decoderForKeyNoThrow(_ key: some CodingKey) -> JSONDecoderImpl {
-        let value: JSON = getValueIfPresent(forKey: key) ?? .init(pointer: nil)
-        let impl = JSONDecoderImpl(json: value, userInfo: impl.userInfo, codingPathNode: impl.codingPathNode.appending(key), options: impl.options)
-        return impl
+    @inline(never)
+    private func decoderForKeyNoThrow(_ key: some CodingKey) -> Decoder {
+        let valPtr = getValuePtrIfPresent(forKey: key)
+        let basePath = state.pointee.buildCodingPath(appending: key)
+        let detached = _DetachedDecoderState(
+            options: state.pointee.options,
+            canReparseRaw: state.pointee.canReparseRaw,
+            basePath: basePath
+        )
+        return _SuperJSONDecoder(storage: detached, valuePtr: valPtr)
     }
 
     @inline(__always)
-    private func getValue(forKey key: some CodingKey) throws -> JSON {
-        guard let valuePtr = key.stringValue.withCString({ yyjson_obj_get(valuePointer, $0) }) else {
-            throw DecodingError.keyNotFound(key, .init(
-                codingPath: codingPath,
-                debugDescription: "No value associated with key \(key) (\"\(key.stringValue)\")."
-            ))
+    private func getValuePtr(forKey key: some CodingKey) throws -> UnsafeMutablePointer<yyjson_val> {
+        var str = key.stringValue
+        let valPtr: UnsafeMutablePointer<yyjson_val>? = str.withUTF8 { buf in
+            if let base = buf.baseAddress {
+                if let iterPtr {
+                    return yyjson_obj_iter_getn(iterPtr, base, buf.count)
+                }
+                return yyjson_obj_getn(objectPtr, base, buf.count)
+            }
+            if let iterPtr {
+                return yyjson_obj_iter_getn(iterPtr, "", 0)
+            }
+            return yyjson_obj_getn(objectPtr, "", 0)
         }
-        return JSON(pointer: valuePtr)
+        guard let valPtr else {
+            throw throwKeyNotFound(key)
+        }
+        return valPtr
     }
 
     @inline(__always)
-    private func getValueIfPresent(forKey key: some CodingKey) -> JSON? {
-        guard let valuePtr = key.stringValue.withCString({ yyjson_obj_get(valuePointer, $0) }) else {
-            return nil
+    private func getValuePtrIfPresent(forKey key: some CodingKey) -> UnsafeMutablePointer<yyjson_val>? {
+        var str = key.stringValue
+        return str.withUTF8 { buf in
+            if let base = buf.baseAddress {
+                if let iterPtr {
+                    return yyjson_obj_iter_getn(iterPtr, base, buf.count)
+                }
+                return yyjson_obj_getn(objectPtr, base, buf.count)
+            }
+            if let iterPtr {
+                return yyjson_obj_iter_getn(iterPtr, "", 0)
+            }
+            return yyjson_obj_getn(objectPtr, "", 0)
         }
-        return JSON(pointer: valuePtr)
     }
 
-    private func createTypeMismatchError(type: Any.Type, forKey key: K, value: JSON) -> DecodingError {
-        return DecodingError.typeMismatch(type, .init(
-            codingPath: self.codingPathNode.path(byAppending: key), debugDescription: "Expected to decode \(type) but found \(value.debugDataTypeDescription) instead."
+    @inline(never)
+    private func throwKeyNotFound(_ key: some CodingKey) -> DecodingError {
+        DecodingError.keyNotFound(key, .init(
+            codingPath: codingPath,
+            debugDescription: "No value associated with key \(key) (\"\(key.stringValue)\")."
         ))
     }
-    
-    @inline(__always)
-    private func decodeInteger<T: FixedWidthInteger>(_ jsonValue: JSON, forKey key: K) throws -> T {
-        guard let int: T =  jsonValue.integer() else {
-            guard jsonValue.isNumber else {
-                throw createTypeMismatchError(type: T.self, forKey: key, value: jsonValue)
-            }
-            throw DecodingError.dataCorrupted(.init(
-                codingPath: codingPath,
-                debugDescription: "Number \(jsonValue.numberValue) is not representable in Swift."
-            ))
-        }
-        return int
+
+    @inline(never)
+    private func createTypeMismatchError(type: Any.Type, forKey key: K, value: JSON) -> DecodingError {
+        DecodingError.typeMismatch(type, .init(
+            codingPath: state.pointee.buildCodingPath(appending: key),
+            debugDescription: "Expected to decode \(type) but found \(value.debugDataTypeDescription) instead."
+        ))
     }
-    
+
     @inline(__always)
-    private func decodeIntegerIfPresent<T: FixedWidthInteger>(_ jsonValue: JSON, forKey key: K) throws -> T? {
-        if jsonValue.isNull { return nil }
-        guard let int: T =  jsonValue.integer() else {
-            guard jsonValue.isNumber else {
-                throw createTypeMismatchError(type: T.self, forKey: key, value: jsonValue)
-            }
-            throw DecodingError.dataCorrupted(.init(
-                codingPath: codingPath,
-                debugDescription: "Number \(jsonValue.numberValue) is not representable in Swift."
-            ))
+    private func decodeInteger<T: FixedWidthInteger>(_ valPtr: UnsafeMutablePointer<yyjson_val>, forKey key: K) throws -> T {
+        let jsonValue = JSON(pointer: valPtr)
+        if let int: T = jsonValue.integer() {
+            return int
         }
-        return int
+        throw throwIntegerError(jsonValue, expectedType: T.self, forKey: key)
+    }
+
+    @inline(__always)
+    private func decodeIntegerIfPresent<T: FixedWidthInteger>(_ valPtr: UnsafeMutablePointer<yyjson_val>, forKey key: K) throws -> T? {
+        if yyjson_is_null(valPtr) { return nil }
+        let jsonValue = JSON(pointer: valPtr)
+        if let int: T = jsonValue.integer() {
+            return int
+        }
+        throw throwIntegerError(jsonValue, expectedType: T.self, forKey: key)
+    }
+
+    @inline(never)
+    private func throwIntegerError<T: FixedWidthInteger>(_ jsonValue: JSON, expectedType: T.Type, forKey key: K) -> DecodingError {
+        guard jsonValue.isNumber else {
+            return createTypeMismatchError(type: T.self, forKey: key, value: jsonValue)
+        }
+        return DecodingError.dataCorrupted(.init(
+            codingPath: codingPath,
+            debugDescription: "Number \(jsonValue.numberValue) is not representable in Swift."
+        ))
     }
 }
 
-private final class PreTransformKeyedDecodingContainer<K: CodingKey>: KeyedDecodingContainerProtocol {
+// MARK: - PreTransformKeyedDecodingContainer (for convertFromSnakeCase / custom key strategies)
+
+private struct PreTransformKeyedDecodingContainer<K: CodingKey>: KeyedDecodingContainerProtocol {
     typealias Key = K
 
-    let impl: JSONDecoderImpl
-    let codingPathNode: CodingPathNode
-    let valuePointer: UnsafeMutablePointer<yyjson_val>?
-    let keyDecodingStrategy: JSONDecoder.KeyDecodingStrategy
-
+    let state: UnsafeMutablePointer<_DecoderState>
+    let objectPtr: UnsafeMutablePointer<yyjson_val>?
     let keyValues: [String: JSON]
-    
-    init(impl: JSONDecoderImpl, codingPathNode: CodingPathNode) throws {
-        self.impl = impl
-        self.codingPathNode = codingPathNode
-        self.valuePointer = impl.topValue.pointer
-        self.keyDecodingStrategy = impl.options.keyDecodingStrategy
-        self.keyValues = try Self.keyValues(
-            from: self.valuePointer,
-            codingPathNode: self.codingPathNode,
-            keyDecodingStrategy: self.keyDecodingStrategy
+
+    init(state: UnsafeMutablePointer<_DecoderState>, objectPtr: UnsafeMutablePointer<yyjson_val>?) throws {
+        self.state = state
+        self.objectPtr = objectPtr
+        self.keyValues = Self.buildKeyValues(
+            from: objectPtr,
+            state: state,
+            keyDecodingStrategy: state.pointee.options.keyDecodingStrategy
         )
     }
-    
-    static func keyValues(
+
+    static func buildKeyValues(
         from valuePointer: UnsafeMutablePointer<yyjson_val>?,
-        codingPathNode: CodingPathNode,
+        state: UnsafeMutablePointer<_DecoderState>,
         keyDecodingStrategy: JSONDecoder.KeyDecodingStrategy
-    ) throws -> [String: JSON] {
+    ) -> [String: JSON] {
         var result: [String: JSON] = [:]
         var iter = yyjson_obj_iter()
-        
         guard yyjson_obj_iter_init(valuePointer, &iter) else {
             return [:]
         }
         result.reserveCapacity(Int(yyjson_obj_size(valuePointer)))
-        
+
         switch keyDecodingStrategy {
         case .convertFromSnakeCase:
             while let keyPtr = yyjson_obj_iter_next(&iter) {
                 if let keyCString = yyjson_get_str(keyPtr), let valuePtr = yyjson_obj_iter_get_val(keyPtr) {
-                    let jsonKey = String(cString: keyCString)
+                    let len = yyjson_get_len(keyPtr)
+                    let jsonKey = String(
+                        decoding: UnsafeBufferPointer(
+                            start: UnsafeRawPointer(keyCString).assumingMemoryBound(to: UInt8.self),
+                            count: len
+                        ),
+                        as: UTF8.self
+                    )
                     result[SnakeCaseKeyConverter.convertFromSnakeCase(jsonKey)]._setIfNil(to: JSON(pointer: valuePtr))
                 }
             }
         case .custom(let converter):
-            let codingPathForCustomConverter = codingPathNode.path
-            
+            let codingPathForCustomConverter = state.pointee.buildCodingPath()
             while let keyPtr = yyjson_obj_iter_next(&iter) {
                 if let keyCString = yyjson_get_str(keyPtr), let valuePtr = yyjson_obj_iter_get_val(keyPtr) {
-                    let jsonKey = String(cString: keyCString)
+                    let len = yyjson_get_len(keyPtr)
+                    let jsonKey = String(
+                        decoding: UnsafeBufferPointer(
+                            start: UnsafeRawPointer(keyCString).assumingMemoryBound(to: UInt8.self),
+                            count: len
+                        ),
+                        as: UTF8.self
+                    )
                     var pathForKey = codingPathForCustomConverter
                     pathForKey.append(_CodingKey(stringValue: jsonKey)!)
                     result[converter(pathForKey).stringValue]._setIfNil(to: JSON(pointer: valuePtr))
@@ -1033,30 +1701,25 @@ private final class PreTransformKeyedDecodingContainer<K: CodingKey>: KeyedDecod
         default:
             while let keyPtr = yyjson_obj_iter_next(&iter) {
                 if let keyCString = yyjson_get_str(keyPtr), let valuePtr = yyjson_obj_iter_get_val(keyPtr) {
-                    let jsonKey = String(cString: keyCString)
+                    let len = yyjson_get_len(keyPtr)
+                    let jsonKey = String(
+                        decoding: UnsafeBufferPointer(
+                            start: UnsafeRawPointer(keyCString).assumingMemoryBound(to: UInt8.self),
+                            count: len
+                        ),
+                        as: UTF8.self
+                    )
                     result[jsonKey]._setIfNil(to: JSON(pointer: valuePtr))
                 }
             }
         }
-        
         return result
     }
 
-    var codingPath : [CodingKey] {
-        impl.codingPath
-    }
-
-    var allKeys: [K] {
-        return keyValues.keys.compactMap { K(stringValue: $0) }
-    }
-
-    func contains(_ key: K) -> Bool {
-        return keyValues[key.stringValue] != nil
-    }
-
-    func decodeNil(forKey key: K) throws -> Bool {
-        return try getValue(forKey: key).isNull
-    }
+    var codingPath: [CodingKey] { state.pointee.buildCodingPath() }
+    var allKeys: [K] { keyValues.keys.compactMap { K(stringValue: $0) } }
+    func contains(_ key: K) -> Bool { keyValues[key.stringValue] != nil }
+    func decodeNil(forKey key: K) throws -> Bool { try getValue(forKey: key).isNull }
 
     func decode(_ type: Bool.Type, forKey key: K) throws -> Bool {
         let jsonValue = try getValue(forKey: key)
@@ -1067,9 +1730,7 @@ private final class PreTransformKeyedDecodingContainer<K: CodingKey>: KeyedDecod
     }
 
     func decodeIfPresent(_ type: Bool.Type, forKey key: K) throws -> Bool? {
-        guard let jsonValue = getValueIfPresent(forKey: key), !jsonValue.isNull else {
-            return nil
-        }
+        guard let jsonValue = getValueIfPresent(forKey: key), !jsonValue.isNull else { return nil }
         guard let bool = jsonValue.bool else {
             throw createTypeMismatchError(type: Bool.self, forKey: key, value: jsonValue)
         }
@@ -1078,216 +1739,135 @@ private final class PreTransformKeyedDecodingContainer<K: CodingKey>: KeyedDecod
 
     func decode(_ type: String.Type, forKey key: K) throws -> String {
         let jsonValue = try getValue(forKey: key)
-        guard let string = impl.options.json5 ? jsonValue.stringWhenJSON5 : jsonValue.string else {
+        guard let string = state.pointee.json5 ? jsonValue.stringWhenJSON5 : jsonValue.string else {
             throw createTypeMismatchError(type: String.self, forKey: key, value: jsonValue)
         }
         return string
     }
 
     func decodeIfPresent(_ type: String.Type, forKey key: K) throws -> String? {
-        guard let jsonValue = getValueIfPresent(forKey: key), !jsonValue.isNull else {
-            return nil
-        }
-        guard let string = impl.options.json5 ? jsonValue.stringWhenJSON5 : jsonValue.string else {
+        guard let jsonValue = getValueIfPresent(forKey: key), !jsonValue.isNull else { return nil }
+        guard let string = state.pointee.json5 ? jsonValue.stringWhenJSON5 : jsonValue.string else {
             throw createTypeMismatchError(type: String.self, forKey: key, value: jsonValue)
         }
         return string
     }
 
     func decode(_: Double.Type, forKey key: K) throws -> Double {
-        let jsonValue = try getValue(forKey: key)
-        return try impl.unboxFloatingPoint(from: jsonValue, as: Double.self, for: codingPathNode, key)
+        try _JSONDecoder(state: state, valuePtr: objectPtr)
+            .unboxFloatingPoint(from: try getValue(forKey: key), as: Double.self, additionalKey: key)
     }
 
     func decodeIfPresent(_: Double.Type, forKey key: K) throws -> Double? {
-        guard let jsonValue = getValueIfPresent(forKey: key), !jsonValue.isNull else {
-            return nil
-        }
-        return try impl.unboxFloatingPoint(from: jsonValue, as: Double.self, for: codingPathNode, key)
+        guard let jsonValue = getValueIfPresent(forKey: key), !jsonValue.isNull else { return nil }
+        return try _JSONDecoder(state: state, valuePtr: objectPtr)
+            .unboxFloatingPoint(from: jsonValue, as: Double.self, additionalKey: key)
     }
 
     func decode(_: Float.Type, forKey key: K) throws -> Float {
-        let jsonValue = try getValue(forKey: key)
-        return try impl.unboxFloatingPoint(from: jsonValue, as: Float.self, for: codingPathNode, key)
+        try _JSONDecoder(state: state, valuePtr: objectPtr)
+            .unboxFloatingPoint(from: try getValue(forKey: key), as: Float.self, additionalKey: key)
     }
 
     func decodeIfPresent(_ type: Float.Type, forKey key: K) throws -> Float? {
-        guard let jsonValue = getValueIfPresent(forKey: key), !jsonValue.isNull else {
-            return nil
-        }
-        return try impl.unboxFloatingPoint(from: jsonValue, as: Float.self, for: codingPathNode, key)
-    }
-    
-    func decode(_: Int.Type, forKey key: K) throws -> Int {
-        let jsonValue = try getValue(forKey: key)
-        return try decodeInteger(jsonValue, forKey: key)
+        guard let jsonValue = getValueIfPresent(forKey: key), !jsonValue.isNull else { return nil }
+        return try _JSONDecoder(state: state, valuePtr: objectPtr)
+            .unboxFloatingPoint(from: jsonValue, as: Float.self, additionalKey: key)
     }
 
+    func decode(_: Int.Type, forKey key: K) throws -> Int { try decodeInteger(try getValue(forKey: key), forKey: key) }
     func decodeIfPresent(_: Int.Type, forKey key: K) throws -> Int? {
-        guard let jsonValue = getValueIfPresent(forKey: key) else {
-            return nil
-        }
+        guard let jsonValue = getValueIfPresent(forKey: key) else { return nil }
         return try decodeIntegerIfPresent(jsonValue, forKey: key)
     }
-
-    func decode(_: Int8.Type, forKey key: K) throws -> Int8 {
-        let jsonValue = try getValue(forKey: key)
-        return try decodeInteger(jsonValue, forKey: key)
-    }
-
+    func decode(_: Int8.Type, forKey key: K) throws -> Int8 { try decodeInteger(try getValue(forKey: key), forKey: key) }
     func decodeIfPresent(_: Int8.Type, forKey key: K) throws -> Int8? {
-        guard let jsonValue = getValueIfPresent(forKey: key) else {
-            return nil
-        }
+        guard let jsonValue = getValueIfPresent(forKey: key) else { return nil }
         return try decodeIntegerIfPresent(jsonValue, forKey: key)
     }
-
-    func decode(_: Int16.Type, forKey key: K) throws -> Int16 {
-        let jsonValue = try getValue(forKey: key)
-        return try decodeInteger(jsonValue, forKey: key)
-    }
-
+    func decode(_: Int16.Type, forKey key: K) throws -> Int16 { try decodeInteger(try getValue(forKey: key), forKey: key) }
     func decodeIfPresent(_: Int16.Type, forKey key: K) throws -> Int16? {
-        guard let jsonValue = getValueIfPresent(forKey: key) else {
-            return nil
-        }
+        guard let jsonValue = getValueIfPresent(forKey: key) else { return nil }
         return try decodeIntegerIfPresent(jsonValue, forKey: key)
     }
-
-    func decode(_: Int32.Type, forKey key: K) throws -> Int32 {
-        let jsonValue = try getValue(forKey: key)
-        return try decodeInteger(jsonValue, forKey: key)
-    }
-
+    func decode(_: Int32.Type, forKey key: K) throws -> Int32 { try decodeInteger(try getValue(forKey: key), forKey: key) }
     func decodeIfPresent(_: Int32.Type, forKey key: K) throws -> Int32? {
-        guard let jsonValue = getValueIfPresent(forKey: key) else {
-            return nil
-        }
+        guard let jsonValue = getValueIfPresent(forKey: key) else { return nil }
         return try decodeIntegerIfPresent(jsonValue, forKey: key)
     }
-
-    func decode(_: Int64.Type, forKey key: K) throws -> Int64 {
-        let jsonValue = try getValue(forKey: key)
-        return try decodeInteger(jsonValue, forKey: key)
-    }
-  
-    @available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, macCatalyst 18.0, visionOS 2.0, *)
-    func decode(_: Int128.Type, forKey key: K) throws -> Int128 {
-        let jsonValue = try getValue(forKey: key)
-        return try decodeInteger(jsonValue, forKey: key)
-    }
-
+    func decode(_: Int64.Type, forKey key: K) throws -> Int64 { try decodeInteger(try getValue(forKey: key), forKey: key) }
     func decodeIfPresent(_: Int64.Type, forKey key: K) throws -> Int64? {
-        guard let jsonValue = getValueIfPresent(forKey: key) else {
-            return nil
-        }
+        guard let jsonValue = getValueIfPresent(forKey: key) else { return nil }
         return try decodeIntegerIfPresent(jsonValue, forKey: key)
     }
-
-    func decode(_: UInt.Type, forKey key: K) throws -> UInt {
-        let jsonValue = try getValue(forKey: key)
-        return try decodeInteger(jsonValue, forKey: key)
-    }
-
-    func decodeIfPresent(_: UInt.Type, forKey key: K) throws -> UInt? {
-        guard let jsonValue = getValueIfPresent(forKey: key) else {
-            return nil
-        }
-        return try decodeIntegerIfPresent(jsonValue, forKey: key)
-    }
-
-    func decode(_: UInt8.Type, forKey key: K) throws -> UInt8 {
-        let jsonValue = try getValue(forKey: key)
-        return try decodeInteger(jsonValue, forKey: key)
-    }
-
-    func decodeIfPresent(_: UInt8.Type, forKey key: K) throws -> UInt8? {
-        guard let jsonValue = getValueIfPresent(forKey: key) else {
-            return nil
-        }
-        return try decodeIntegerIfPresent(jsonValue, forKey: key)
-    }
-
-    func decode(_: UInt16.Type, forKey key: K) throws -> UInt16 {
-        let valuePointer = try getValue(forKey: key)
-        return try decodeInteger(valuePointer, forKey: key)
-    }
-
-    func decodeIfPresent(_: UInt16.Type, forKey key: K) throws -> UInt16? {
-        guard let jsonValue = getValueIfPresent(forKey: key) else {
-            return nil
-        }
-        return try decodeIntegerIfPresent(jsonValue, forKey: key)
-    }
-
-    func decode(_: UInt32.Type, forKey key: K) throws -> UInt32 {
-        let jsonValue = try getValue(forKey: key)
-        return try decodeInteger(jsonValue, forKey: key)
-    }
-
-    func decodeIfPresent(_: UInt32.Type, forKey key: K) throws -> UInt32? {
-        guard let jsonValue = getValueIfPresent(forKey: key) else {
-            return nil
-        }
-        return try decodeIntegerIfPresent(jsonValue, forKey: key)
-    }
-
-    func decode(_: UInt64.Type, forKey key: K) throws -> UInt64 {
-        let jsonValue = try getValue(forKey: key)
-        return try decodeInteger(jsonValue, forKey: key)
-    }
-  
     @available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, macCatalyst 18.0, visionOS 2.0, *)
-    func decode(_: UInt128.Type, forKey key: K) throws -> UInt128 {
-        let jsonValue = try getValue(forKey: key)
-        return try decodeInteger(jsonValue, forKey: key)
-    }
+    func decode(_: Int128.Type, forKey key: K) throws -> Int128 { try decodeInteger(try getValue(forKey: key), forKey: key) }
 
-    func decodeIfPresent(_: UInt64.Type, forKey key: K) throws -> UInt64? {
-        guard let jsonValue = getValueIfPresent(forKey: key) else {
-            return nil
-        }
+    func decode(_: UInt.Type, forKey key: K) throws -> UInt { try decodeInteger(try getValue(forKey: key), forKey: key) }
+    func decodeIfPresent(_: UInt.Type, forKey key: K) throws -> UInt? {
+        guard let jsonValue = getValueIfPresent(forKey: key) else { return nil }
         return try decodeIntegerIfPresent(jsonValue, forKey: key)
     }
+    func decode(_: UInt8.Type, forKey key: K) throws -> UInt8 { try decodeInteger(try getValue(forKey: key), forKey: key) }
+    func decodeIfPresent(_: UInt8.Type, forKey key: K) throws -> UInt8? {
+        guard let jsonValue = getValueIfPresent(forKey: key) else { return nil }
+        return try decodeIntegerIfPresent(jsonValue, forKey: key)
+    }
+    func decode(_: UInt16.Type, forKey key: K) throws -> UInt16 { try decodeInteger(try getValue(forKey: key), forKey: key) }
+    func decodeIfPresent(_: UInt16.Type, forKey key: K) throws -> UInt16? {
+        guard let jsonValue = getValueIfPresent(forKey: key) else { return nil }
+        return try decodeIntegerIfPresent(jsonValue, forKey: key)
+    }
+    func decode(_: UInt32.Type, forKey key: K) throws -> UInt32 { try decodeInteger(try getValue(forKey: key), forKey: key) }
+    func decodeIfPresent(_: UInt32.Type, forKey key: K) throws -> UInt32? {
+        guard let jsonValue = getValueIfPresent(forKey: key) else { return nil }
+        return try decodeIntegerIfPresent(jsonValue, forKey: key)
+    }
+    func decode(_: UInt64.Type, forKey key: K) throws -> UInt64 { try decodeInteger(try getValue(forKey: key), forKey: key) }
+    func decodeIfPresent(_: UInt64.Type, forKey key: K) throws -> UInt64? {
+        guard let jsonValue = getValueIfPresent(forKey: key) else { return nil }
+        return try decodeIntegerIfPresent(jsonValue, forKey: key)
+    }
+    @available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, macCatalyst 18.0, visionOS 2.0, *)
+    func decode(_: UInt128.Type, forKey key: K) throws -> UInt128 { try decodeInteger(try getValue(forKey: key), forKey: key) }
 
     func decode<T: Decodable>(_ type: T.Type, forKey key: K) throws -> T {
-        return try impl.unbox(try getValue(forKey: key), as: type, for: codingPathNode, key)
+        try _JSONDecoder(state: state, valuePtr: objectPtr)
+            .unbox(try getValue(forKey: key), as: type, additionalKey: key)
     }
 
     func decodeIfPresent<T: Decodable>(_ type: T.Type, forKey key: K) throws -> T? {
-        guard let jsonValue = getValueIfPresent(forKey: key) else {
-            return nil
-        }
-        if jsonValue.isNull { return nil }
-        return try impl.unbox(jsonValue, as: type, for: codingPathNode, key)
+        guard let jsonValue = getValueIfPresent(forKey: key), !jsonValue.isNull else { return nil }
+        return try _JSONDecoder(state: state, valuePtr: objectPtr)
+            .unbox(jsonValue, as: type, additionalKey: key)
     }
 
     func nestedContainer<NestedKey: CodingKey>(keyedBy type: NestedKey.Type, forKey key: K) throws -> KeyedDecodingContainer<NestedKey> {
         let value = try getValue(forKey: key)
-        return try impl.with(value: value, path: codingPathNode.appending(key)) {
-            try impl.container(keyedBy: type)
-        }
+        state.pointee.pushKey(key)
+        defer { state.pointee.popPath() }
+        return try _JSONDecoder(state: state, valuePtr: value.pointer).container(keyedBy: type)
     }
 
     func nestedUnkeyedContainer(forKey key: K) throws -> UnkeyedDecodingContainer {
         let value = try getValue(forKey: key)
-        return try impl.with(value: value, path: codingPathNode.appending(key)) {
-            try impl.unkeyedContainer()
-        }
+        state.pointee.pushKey(key)
+        defer { state.pointee.popPath() }
+        return try _JSONDecoder(state: state, valuePtr: value.pointer).unkeyedContainer()
     }
 
-    func superDecoder() throws -> Decoder {
-        return decoderForKeyNoThrow(_CodingKey.super)
-    }
+    func superDecoder() throws -> Decoder { decoderForKeyNoThrow(_CodingKey.super) }
+    func superDecoder(forKey key: K) throws -> Decoder { decoderForKeyNoThrow(key) }
 
-    func superDecoder(forKey key: K) throws -> Decoder {
-        return decoderForKeyNoThrow(key)
-    }
-
-    private func decoderForKeyNoThrow(_ key: some CodingKey) -> JSONDecoderImpl {
-        let value: JSON = getValueIfPresent(forKey: key) ?? .init(pointer: nil)
-        let impl = JSONDecoderImpl(json: value, userInfo: impl.userInfo, codingPathNode: impl.codingPathNode.appending(key), options: impl.options)
-        return impl
+    private func decoderForKeyNoThrow(_ key: some CodingKey) -> Decoder {
+        let valPtr = getValueIfPresent(forKey: key)?.pointer
+        let basePath = state.pointee.buildCodingPath(appending: key)
+        let detached = _DetachedDecoderState(
+            options: state.pointee.options,
+            canReparseRaw: state.pointee.canReparseRaw,
+            basePath: basePath
+        )
+        return _SuperJSONDecoder(storage: detached, valuePtr: valPtr)
     }
 
     @inline(__always)
@@ -1303,21 +1883,19 @@ private final class PreTransformKeyedDecodingContainer<K: CodingKey>: KeyedDecod
 
     @inline(__always)
     private func getValueIfPresent(forKey key: some CodingKey) -> JSON? {
-        guard let value = keyValues[key.stringValue] else {
-            return nil
-        }
-        return value
+        keyValues[key.stringValue]
     }
 
     private func createTypeMismatchError(type: Any.Type, forKey key: K, value: JSON) -> DecodingError {
-        return DecodingError.typeMismatch(type, .init(
-            codingPath: self.codingPathNode.path(byAppending: key), debugDescription: "Expected to decode \(type) but found \(value.debugDataTypeDescription) instead."
+        DecodingError.typeMismatch(type, .init(
+            codingPath: state.pointee.buildCodingPath(appending: key),
+            debugDescription: "Expected to decode \(type) but found \(value.debugDataTypeDescription) instead."
         ))
     }
-    
+
     @inline(__always)
     private func decodeInteger<T: FixedWidthInteger>(_ jsonValue: JSON, forKey key: K) throws -> T {
-        guard let int: T =  jsonValue.integer() else {
+        guard let int: T = jsonValue.integer() else {
             guard jsonValue.isNumber else {
                 throw createTypeMismatchError(type: T.self, forKey: key, value: jsonValue)
             }
@@ -1328,241 +1906,202 @@ private final class PreTransformKeyedDecodingContainer<K: CodingKey>: KeyedDecod
         }
         return int
     }
-    
+
     @inline(__always)
     private func decodeIntegerIfPresent<T: FixedWidthInteger>(_ jsonValue: JSON, forKey key: K) throws -> T? {
         if jsonValue.isNull { return nil }
-        guard let int: T =  jsonValue.integer() else {
-            guard jsonValue.isNumber else {
-                throw createTypeMismatchError(type: T.self, forKey: key, value: jsonValue)
-            }
-            throw DecodingError.dataCorrupted(.init(
-                codingPath: codingPath,
-                debugDescription: "Number \(jsonValue.numberValue) is not representable in Swift."
-            ))
-        }
-        return int
+        return try decodeInteger(jsonValue, forKey: key)
     }
 }
 
-// MARK: - UnkeyedDecodingContainer
+// MARK: - JSONUnkeyedDecodingContainer (24 bytes: fits inline in `any UnkeyedDecodingContainer` existential!)
 
 private struct JSONUnkeyedDecodingContainer: UnkeyedDecodingContainer {
-    let impl: JSONDecoderImpl
-    var arrayPointer: UnsafeMutablePointer<yyjson_val>?
-    var count: Int?
-    
-    private var arrayIterator: yyjson_arr_iter
+    let state: UnsafeMutablePointer<_DecoderState>
+    private var cur: UnsafeMutablePointer<yyjson_val>?
+    // High 32 bits: count, Low 32 bits: currentIndex
+    private var packed: UInt64
 
-    var isAtEnd: Bool { currentIndex >= (count ?? 0) }
-    var currentIndex = 0
+    @inline(__always)
+    init(state: UnsafeMutablePointer<_DecoderState>, arrayPtr: UnsafeMutablePointer<yyjson_val>?) {
+        self.state = state
+        let c = UInt64(yyjson_arr_size(arrayPtr))
+        self.cur = c > 0 ? yyjson_arr_get_first(arrayPtr) : nil
+        self.packed = c << 32
+    }
 
-    init(impl: JSONDecoderImpl, codingPathNode: CodingPathNode) throws {
-        self.impl = impl
-        self.codingPathNode = codingPathNode
-        self.arrayPointer = impl.topValue.pointer
-        
-        self.count = Int(yyjson_arr_size(arrayPointer))
-        
-        self.arrayIterator = yyjson_arr_iter()
-        guard yyjson_arr_iter_init(arrayPointer, &self.arrayIterator) else {
-            throw DecodingError.dataCorrupted(.init(
-                codingPath: codingPathNode.path,
-                debugDescription: "Can not init array iterator."
-            ))
+    @inline(__always)
+    var count: Int? { Int(packed >> 32) }
+
+    @inline(__always)
+    var currentIndex: Int { Int(packed & 0xFFFF_FFFF) }
+
+    @inline(__always)
+    var isAtEnd: Bool { (packed & 0xFFFF_FFFF) >= (packed >> 32) }
+
+    var codingPath: [CodingKey] { state.pointee.buildCodingPath() }
+
+    @inline(__always)
+    private var currentCodingPath: [CodingKey] {
+        state.pointee.buildCodingPath(appendingIndex: currentIndex)
+    }
+
+    @inline(__always)
+    private func currentValue<T>(ofType type: T.Type) throws -> UnsafeMutablePointer<yyjson_val>? {
+        if _fastPath(!isAtEnd) {
+            return cur
         }
+        throw throwAtEnd(ofType: type)
     }
 
-    let codingPathNode: CodingPathNode
-    
-    @inline(__always)
-    var codingPath: [CodingKey] {
-        codingPathNode.path
-    }
-
-    @inline(__always)
-    var currentIndexKey : _CodingKey {
-        .init(index: currentIndex)
-    }
-
-    @inline(__always)
-    var currentCodingPath: [CodingKey] {
-        codingPathNode.path(byAppendingIndex: currentIndex)
-    }
-    
-    @inline(__always)
-    private mutating func valueFromIterator<T>(ofType type: T.Type) throws -> JSON {
-        if !isAtEnd {
-            return JSON(pointer: arrayIterator.cur)
-        }
-        
-        var path = self.codingPath
-        path.append(_CodingKey(index: currentIndex))
-        throw DecodingError.valueNotFound(
+    @inline(never)
+    private func throwAtEnd<T>(ofType type: T.Type) -> DecodingError {
+        DecodingError.valueNotFound(
             type,
             .init(
-                codingPath: path,
+                codingPath: currentCodingPath,
                 debugDescription: "Cannot get next value -- unkeyed container is at end.",
                 underlyingError: nil
             )
         )
     }
-    
+
     @inline(__always)
-    private mutating func advanceToNextValue() {
-        currentIndex += 1
-        yyjson_arr_iter_next(&arrayIterator)
-    }
-
-    mutating func decodeNil() throws -> Bool {
-        let value = try valueFromIterator(ofType: Never.self)
-        if value.isNull {
-            advanceToNextValue()
-            return true
+    private mutating func advance() {
+        packed &+= 1
+        if (packed & 0xFFFF_FFFF) < (packed >> 32) {
+            cur = unsafe_yyjson_get_next(cur)
         } else {
-            // The protocol states:
-            // If the value is not null, does not increment currentIndex.
-            return false
+            cur = nil
         }
     }
 
+    @inline(__always)
+    mutating func decodeNil() throws -> Bool {
+        let ptr = try currentValue(ofType: Never.self)
+        if yyjson_is_null(ptr) {
+            advance()
+            return true
+        }
+        return false
+    }
+
+    @inline(__always)
     mutating func decode(_ type: Bool.Type) throws -> Bool {
-        let value = try valueFromIterator(ofType: Bool.self)
-        guard let bool = value.bool else {
-            throw impl.createTypeMismatchError(type: type, for: codingPath, value: value)
+        let ptr = try currentValue(ofType: Bool.self)
+        guard yyjson_is_bool(ptr) else {
+            throw _JSONDecoder(state: state, valuePtr: ptr).createTypeMismatchError(type: type, for: codingPath, value: JSON(pointer: ptr))
         }
-        advanceToNextValue()
-        return bool
+        advance()
+        return unsafe_yyjson_get_bool(ptr)
     }
 
+    @inline(__always)
     mutating func decode(_ type: String.Type) throws -> String {
-        let value = try valueFromIterator(ofType: String.self)
-        guard let string = impl.options.json5 ? value.stringWhenJSON5 : value.string else {
-            throw impl.createTypeMismatchError(type: type, for: currentCodingPath, value: value)
+        let ptr = try currentValue(ofType: String.self)
+        let val = JSON(pointer: ptr)
+        guard let string = state.pointee.json5 ? val.stringWhenJSON5 : val.string else {
+            throw _JSONDecoder(state: state, valuePtr: ptr).createTypeMismatchError(type: type, for: currentCodingPath, value: val)
         }
-        advanceToNextValue()
+        advance()
         return string
     }
 
+    @inline(__always)
     mutating func decode(_: Double.Type) throws -> Double {
-        let value = try valueFromIterator(ofType: Double.self)
-        let result = try impl.unboxFloatingPoint(from: value, as: Double.self, for: codingPathNode, _CodingKey(index: currentIndex))
-        advanceToNextValue()
+        let ptr = try currentValue(ofType: Double.self)
+        let result = try _JSONDecoder(state: state, valuePtr: ptr)
+            .unboxFloatingPointWithIndex(from: JSON(pointer: ptr), as: Double.self, index: currentIndex)
+        advance()
         return result
     }
 
-    mutating func decode(_: Int.Type) throws -> Int {
-        let value = try valueFromIterator(ofType: Int.self)
-        return try decodeInteger(value)
+    @inline(__always)
+    mutating func decode(_: Float.Type) throws -> Float {
+        let ptr = try currentValue(ofType: Float.self)
+        let result = try _JSONDecoder(state: state, valuePtr: ptr)
+            .unboxFloatingPointWithIndex(from: JSON(pointer: ptr), as: Float.self, index: currentIndex)
+        advance()
+        return result
     }
 
-    mutating func decode(_: Int8.Type) throws -> Int8 {
-        let value = try valueFromIterator(ofType: Int8.self)
-        return try decodeInteger(value)
-    }
+    @inline(__always) mutating func decode(_: Int.Type) throws -> Int { try decodeInteger(try currentValue(ofType: Int.self)) }
+    @inline(__always) mutating func decode(_: Int8.Type) throws -> Int8 { try decodeInteger(try currentValue(ofType: Int8.self)) }
+    @inline(__always) mutating func decode(_: Int16.Type) throws -> Int16 { try decodeInteger(try currentValue(ofType: Int16.self)) }
+    @inline(__always) mutating func decode(_: Int32.Type) throws -> Int32 { try decodeInteger(try currentValue(ofType: Int32.self)) }
+    @inline(__always) mutating func decode(_: Int64.Type) throws -> Int64 { try decodeInteger(try currentValue(ofType: Int64.self)) }
 
-    mutating func decode(_: Int16.Type) throws -> Int16 {
-        let value = try valueFromIterator(ofType: Int16.self)
-        return try decodeInteger(value)
-    }
-
-    mutating func decode(_: Int32.Type) throws -> Int32 {
-        let value = try valueFromIterator(ofType: Int32.self)
-        return try decodeInteger(value)
-    }
-
-    mutating func decode(_: Int64.Type) throws -> Int64 {
-        let value = try valueFromIterator(ofType: Int64.self)
-        return try decodeInteger(value)
-    }
-  
     @available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, macCatalyst 18.0, visionOS 2.0, *)
-    mutating func decode(_: Int128.Type) throws -> Int128 {
-        let value = try valueFromIterator(ofType: Int128.self)
-        return try decodeInteger(value)
-    }
+    @inline(__always) mutating func decode(_: Int128.Type) throws -> Int128 { try decodeInteger(try currentValue(ofType: Int128.self)) }
 
-    mutating func decode(_: UInt.Type) throws -> UInt {
-        let value = try valueFromIterator(ofType: UInt.self)
-        return try decodeInteger(value)
-    }
+    @inline(__always) mutating func decode(_: UInt.Type) throws -> UInt { try decodeInteger(try currentValue(ofType: UInt.self)) }
+    @inline(__always) mutating func decode(_: UInt8.Type) throws -> UInt8 { try decodeInteger(try currentValue(ofType: UInt8.self)) }
+    @inline(__always) mutating func decode(_: UInt16.Type) throws -> UInt16 { try decodeInteger(try currentValue(ofType: UInt16.self)) }
+    @inline(__always) mutating func decode(_: UInt32.Type) throws -> UInt32 { try decodeInteger(try currentValue(ofType: UInt32.self)) }
+    @inline(__always) mutating func decode(_: UInt64.Type) throws -> UInt64 { try decodeInteger(try currentValue(ofType: UInt64.self)) }
 
-    mutating func decode(_: UInt8.Type) throws -> UInt8 {
-        let value = try valueFromIterator(ofType: UInt.self)
-        return try decodeInteger(value)
-    }
-
-    mutating func decode(_: UInt16.Type) throws -> UInt16 {
-        let value = try valueFromIterator(ofType: UInt.self)
-        return try decodeInteger(value)
-    }
-
-    mutating func decode(_: UInt32.Type) throws -> UInt32 {
-        let value = try valueFromIterator(ofType: UInt.self)
-        return try decodeInteger(value)
-    }
-
-    mutating func decode(_: UInt64.Type) throws -> UInt64 {
-        let value = try valueFromIterator(ofType: UInt.self)
-        return try decodeInteger(value)
-    }
-  
     @available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, macCatalyst 18.0, visionOS 2.0, *)
-    mutating func decode(_: UInt128.Type) throws -> UInt128 {
-        let value = try valueFromIterator(ofType: UInt.self)
-        return try decodeInteger(value)
-    }
+    @inline(__always) mutating func decode(_: UInt128.Type) throws -> UInt128 { try decodeInteger(try currentValue(ofType: UInt128.self)) }
 
+    @inline(__always)
     mutating func decode<T: Decodable>(_ type: T.Type) throws -> T {
-        let value = try valueFromIterator(ofType: type)
-        let result = try impl.unbox(value, as: type, for: codingPathNode, currentIndexKey)
-        advanceToNextValue()
+        let ptr = try currentValue(ofType: type)
+        let result = try _JSONDecoder(state: state, valuePtr: ptr)
+            .unboxWithIndex(JSON(pointer: ptr), as: type, index: currentIndex)
+        advance()
         return result
     }
 
     mutating func nestedContainer<NestedKey: CodingKey>(keyedBy type: NestedKey.Type) throws -> KeyedDecodingContainer<NestedKey> {
-        let value = try valueFromIterator(ofType: KeyedDecodingContainer<NestedKey>.self)
-        let container = try impl.with(value: value, path: codingPathNode.appending(index: currentIndex)) {
-            try impl.container(keyedBy: type)
-        }
-        advanceToNextValue()
+        let ptr = try currentValue(ofType: KeyedDecodingContainer<NestedKey>.self)
+        state.pointee.pushIndex(currentIndex)
+        defer { state.pointee.popPath() }
+        let container = try _JSONDecoder(state: state, valuePtr: ptr).container(keyedBy: type)
+        advance()
         return container
     }
 
     mutating func nestedUnkeyedContainer() throws -> UnkeyedDecodingContainer {
-        let value = try valueFromIterator(ofType: UnkeyedDecodingContainer.self)
-        let container = try impl.with(value: value, path: codingPathNode.appending(index: currentIndex)) {
-            try impl.unkeyedContainer()
-        }
-        advanceToNextValue()
+        let ptr = try currentValue(ofType: UnkeyedDecodingContainer.self)
+        state.pointee.pushIndex(currentIndex)
+        defer { state.pointee.popPath() }
+        let container = try _JSONDecoder(state: state, valuePtr: ptr).unkeyedContainer()
+        advance()
         return container
     }
 
     mutating func superDecoder() throws -> Decoder {
-        let value = try valueFromIterator(ofType: Decoder.self)
-        let decoder = JSONDecoderImpl(
-            json: value,
-            userInfo: impl.userInfo,
-            codingPathNode: codingPathNode.appending(index: currentIndex),
-            options: impl.options
+        let ptr = try currentValue(ofType: Decoder.self)
+        let basePath = currentCodingPath
+        let detached = _DetachedDecoderState(
+            options: state.pointee.options,
+            canReparseRaw: state.pointee.canReparseRaw,
+            basePath: basePath
         )
-        advanceToNextValue()
-        return decoder
+        advance()
+        return _SuperJSONDecoder(storage: detached, valuePtr: ptr)
     }
-    
+
     @inline(__always)
-    private mutating func decodeInteger<T: FixedWidthInteger>(_ jsonValue: JSON) throws -> T {
+    private mutating func decodeInteger<T: FixedWidthInteger>(_ ptr: UnsafeMutablePointer<yyjson_val>?) throws -> T {
+        let jsonValue = JSON(pointer: ptr)
         guard let int: T = jsonValue.integer() else {
-            guard jsonValue.isNumber else {
-                throw impl.createTypeMismatchError(type: T.self, for: currentCodingPath, value: jsonValue)
-            }
-            throw DecodingError.dataCorrupted(.init(
-                codingPath: codingPath,
-                debugDescription: "Number \(jsonValue.numberValue) is not representable in Swift."
-            ))
+            throw throwIntegerError(jsonValue, expectedType: T.self)
         }
-        advanceToNextValue()
+        advance()
         return int
+    }
+
+    @inline(never)
+    private func throwIntegerError<T: FixedWidthInteger>(_ jsonValue: JSON, expectedType: T.Type) -> DecodingError {
+        guard jsonValue.isNumber else {
+            return _JSONDecoder(state: state, valuePtr: jsonValue.pointer)
+                .createTypeMismatchError(type: T.self, for: currentCodingPath, value: jsonValue)
+        }
+        return DecodingError.dataCorrupted(.init(
+            codingPath: codingPath,
+            debugDescription: "Number \(jsonValue.numberValue) is not representable in Swift."
+        ))
     }
 }
 

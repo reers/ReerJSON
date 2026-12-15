@@ -11,39 +11,28 @@ ReerJSON is a really fast JSON parser, and it's inspired by [ZippyJSON](https://
 
 # Benchmarks
 
+> Tested with `ReerJSON (main)`, `PopJSON 1.5.0`, `swift-yyjson 0.6.1`, `ZippyJSON 1.2.15`, and `IkigaJSON 2.3.2` (300 iterations per test in Release mode).  
+> [Code for Benchmarks](https://github.com/vnixx/ReerJSONBenchmark)
+
 ## JSONDecoder
 
-### iOS 17+
+### iPhone 16 — iOS 26.5
 
-![CleanShot 2025-09-18 at 14 31 41@2x](https://github.com/user-attachments/assets/2fd6d82b-7a5f-4d6a-a6e5-3b0cd1682acd)
+<img width="2480" height="1400" alt="decoder_iphone16_ios26_5@2x" src="https://github.com/user-attachments/assets/9735c487-b885-4f73-8fc3-535cde773fac" />
 
-![CleanShot 2025-09-18 at 14 33 30@2x](https://github.com/user-attachments/assets/1cab62ec-077a-4c20-a294-9b5fb01ce5c6)
+### Apple M3 Ultra 96GB — macOS 27.2.1
 
-### Lower than iOS 17
-
-![CleanShot 2025-09-18 at 14 37 04@2x](https://github.com/user-attachments/assets/ed201e1a-c1dc-4ec6-8036-2316bd5bccc4)
-
-### macOS
-
-![CleanShot 2025-09-18 at 13 40 05@2x](https://github.com/user-attachments/assets/3f814fa3-72b0-4005-bea5-7391105aa6dd)
+<img width="2480" height="1400" alt="decoder_m3ultra_macos27_2_1@2x" src="https://github.com/user-attachments/assets/b8af0128-4e1a-4dfb-b053-83177b37dbea" />
 
 ## JSONEncoder
 
-<img width="1233" height="708" alt="ios1" src="https://github.com/user-attachments/assets/1abce9a2-a17b-467d-8edb-6082bc79476b" />
-<img width="2474" height="1416" alt="CleanShot 2026-04-15 at 12 43 58@2x" src="https://github.com/user-attachments/assets/f81b77e7-6cb9-4ec1-b11d-9bf5ecfd714e" />
-<img width="2464" height="1418" alt="CleanShot 2026-04-15 at 12 46 05@2x" src="https://github.com/user-attachments/assets/57d76606-a76f-453c-a5e0-f0c77ce2872d" />
+### iPhone 16 — iOS 26.5
 
-> On older/lower-end chips (e.g. A11), yyjson's "build DOM tree then serialize" approach is bottlenecked by smaller caches and weaker branch prediction — exactly the hardware traits yyjson's README states it depends on ("high instruction level parallelism, excellent branch predictor"). IkigaJSON's streaming byte-buffer design avoids building an intermediate tree, making it less sensitive to these hardware limitations and thus faster in certain scenarios on constrained processors
+<img width="2480" height="1400" alt="encoder_iphone16_ios26_5@2x" src="https://github.com/user-attachments/assets/9c71b3a1-fed6-47f8-8d83-82f8c7bb0f2a" />
 
-### macOS
+### Apple M3 Ultra 96GB — macOS 27.2.1
 
-<img width="1234" height="710" alt="macos" src="https://github.com/user-attachments/assets/3ddf4ff8-fa3a-4cae-ad70-a9653f981acb" />
-
-
-
-Tested with ReerJSON 1.0.1, ZippyJSON 1.2.15, IkigaJSON 2.3.2
-
-[Code for Benchmarks](https://github.com/Asura19/ReerJSONBenchmark)
+<img width="2480" height="1400" alt="encoder_m3ultra_macos27_2_1@2x" src="https://github.com/user-attachments/assets/d7aa51d9-6cda-44e8-9516-6e0f460163a0" />
 
 # Installation
 

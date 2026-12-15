@@ -170,6 +170,14 @@ open class ReerJSONEncoder {
         var nonConformingFloatEncodingStrategy: JSONEncoder.NonConformingFloatEncodingStrategy = .throw
         var keyEncodingStrategy: JSONEncoder.KeyEncodingStrategy = .useDefaultKeys
         var userInfo: [CodingUserInfoKey: any Sendable] = [:]
+
+        @inline(__always)
+        var hasCustomStrategy: Bool {
+            if case .custom = keyEncodingStrategy { return true }
+            if case .custom = dateEncodingStrategy { return true }
+            if case .custom = dataEncodingStrategy { return true }
+            return false
+        }
     }
 
     fileprivate var options = Options()
@@ -184,11 +192,38 @@ open class ReerJSONEncoder {
     }
 
     open func encode<T: Encodable>(_ value: T) throws -> Data {
+        let options = optionsSnapshot()
+        let outputFormatting = options.outputFormatting
+        let escapeSlashes: Bool
+        if #available(macOS 10.15, iOS 13.0, watchOS 6.0, tvOS 13.0, *) {
+            escapeSlashes = !outputFormatting.contains(.withoutEscapingSlashes)
+        } else {
+            escapeSlashes = true
+        }
+
+        if !outputFormatting.contains(.prettyPrinted)
+            && !outputFormatting.contains(.sortedKeys)
+            && !options.hasCustomStrategy {
+            do {
+                return try DirectJSONEncoder.encode(value, options: options, escapeSlashes: escapeSlashes)
+            } catch _EncoderFallbackError.fallbackToDOM {
+                // Fall through to yyjson DOM encoder for duplicate keys, interleaved containers, or deep/wide objects.
+            }
+        }
+
+        return try encodeWithDOM(value, options: options, escapeSlashes: escapeSlashes)
+    }
+
+    private func encodeWithDOM<T: Encodable>(
+        _ value: T,
+        options: Options,
+        escapeSlashes: Bool
+    ) throws -> Data {
         let doc = yyjson_mut_doc_new(nil)!
         defer { yyjson_mut_doc_free(doc) }
         
-        let encoder = JSONEncoderImpl(doc: doc, codingPath: [], options: optionsSnapshot())
-        let outputFormatting = encoder.options.outputFormatting
+        let encoder = JSONEncoderImpl(doc: doc, codingPath: [], options: options)
+        let outputFormatting = options.outputFormatting
         
         if let date = value as? Date {
             encoder.singleValue = try encoder.wrapDateValue(date, for: nil)
@@ -221,11 +256,7 @@ open class ReerJSONEncoder {
         if outputFormatting.contains(.prettyPrinted) {
             writeFlag |= YYJSON_WRITE_PRETTY_TWO_SPACES
         }
-        if #available(macOS 10.15, iOS 13.0, watchOS 6.0, tvOS 13.0, *) {
-            if !outputFormatting.contains(.withoutEscapingSlashes) {
-                writeFlag |= YYJSON_WRITE_ESCAPE_SLASHES
-            }
-        } else {
+        if escapeSlashes {
             writeFlag |= YYJSON_WRITE_ESCAPE_SLASHES
         }
         
@@ -236,8 +267,7 @@ open class ReerJSONEncoder {
                 debugDescription: "Unable to encode the given top-level value to JSON."
             ))
         }
-        defer { free(cstr) }
-        return Data(bytes: cstr, count: len)
+        return Data(bytesNoCopy: cstr, count: len, deallocator: .free)
     }
     
     #if !os(Linux)
@@ -281,8 +311,7 @@ open class ReerJSONEncoder {
                 debugDescription: "Unable to encode the given top-level value to JSON."
             ))
         }
-        defer { free(cstr) }
-        return Data(bytes: cstr, count: len)
+        return Data(bytesNoCopy: cstr, count: len, deallocator: .free)
     }
     
     @available(macOS 12, iOS 15, tvOS 15, watchOS 8, visionOS 1, *)

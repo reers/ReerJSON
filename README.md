@@ -18,21 +18,24 @@ ReerJSON is a really fast JSON parser, and it's inspired by [ZippyJSON](https://
 
 ### iPhone 16 — iOS 26.5
 
-<img width="2480" height="1400" alt="decoder_iphone16_ios26_5@2x" src="https://github.com/user-attachments/assets/9735c487-b885-4f73-8fc3-535cde773fac" />
+<img width="2480" height="1400" alt="decoder_iphone16_ios26_5@2x" src="https://github.com/user-attachments/assets/bc49a84f-debd-4799-85ad-d47baf6b17b6" />
 
 ### Apple M3 Ultra 96GB — macOS 27.2.1
 
-<img width="2480" height="1400" alt="decoder_m3ultra_macos27_2_1@2x" src="https://github.com/user-attachments/assets/b8af0128-4e1a-4dfb-b053-83177b37dbea" />
+<img width="2480" height="1400" alt="decoder_m3ultra_macos27_2_1@2x" src="https://github.com/user-attachments/assets/a1c3fe1f-fd39-4f5d-b3e4-f7cf3272e24e" />
+
 
 ## JSONEncoder
 
 ### iPhone 16 — iOS 26.5
 
-<img width="2480" height="1400" alt="encoder_iphone16_ios26_5@2x" src="https://github.com/user-attachments/assets/9c71b3a1-fed6-47f8-8d83-82f8c7bb0f2a" />
+<img width="2480" height="1400" alt="encoder_iphone16_ios26_5@2x" src="https://github.com/user-attachments/assets/5489b8d5-c6d5-4171-961d-63026f4c78aa" />
+
 
 ### Apple M3 Ultra 96GB — macOS 27.2.1
 
-<img width="2480" height="1400" alt="encoder_m3ultra_macos27_2_1@2x" src="https://github.com/user-attachments/assets/d7aa51d9-6cda-44e8-9516-6e0f460163a0" />
+<img width="2480" height="1400" alt="encoder_m3ultra_macos27_2_1@2x" src="https://github.com/user-attachments/assets/abe07f81-108b-4129-aebe-fed7963a8935" />
+
 
 # Installation
 

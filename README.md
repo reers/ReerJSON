@@ -11,7 +11,7 @@ ReerJSON is a really fast JSON parser, and it's inspired by [ZippyJSON](https://
 
 # Benchmarks
 
-> Tested with `ReerJSON (main)`, `PopJSON 1.5.0`, `swift-yyjson 0.6.1`, `ZippyJSON 1.2.15`, and `IkigaJSON 2.3.2` (300 iterations per test in Release mode).  
+> Tested with `ReerJSON 1.2.2`, `PopJSON 1.5.0`, `swift-yyjson 0.6.1`, `ZippyJSON 1.2.15`, and `IkigaJSON 2.3.2` (300 iterations per test in Release mode).  
 > [Code for Benchmarks](https://github.com/vnixx/ReerJSONBenchmark)
 
 ## JSONDecoder
@@ -47,7 +47,7 @@ Mac Catalyst 15, and visionOS 1.
 
 Add dependency in `Package.swift` or project `Package Dependencies`
 ```swift
-.package(url: "https://github.com/reers/ReerJSON.git", from: "1.2.1"),
+.package(url: "https://github.com/reers/ReerJSON.git", from: "1.2.2"),
 ```
 
 Depend on `ReerJSON` in your target.

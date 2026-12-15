@@ -459,7 +459,7 @@ private struct _JSONDecoder: Decoder {
         }
         throw DecodingError.typeMismatch([String: Any].self, DecodingError.Context(
             codingPath: codingPath,
-            debugDescription: "Expected to decode \([String: Any].self) but found \(topValue.debugDataTypeDescription) instead."
+            debugDescription: "Expected to decode Dictionary<String, Any> but found \(topValue.debugDataTypeDescription) instead."
         ))
     }
 
@@ -480,7 +480,7 @@ private struct _JSONDecoder: Decoder {
         }
         throw DecodingError.typeMismatch([Any].self, DecodingError.Context(
             codingPath: codingPath,
-            debugDescription: "Expected to decode \([Any].self) but found \(topValue.debugDataTypeDescription) instead."
+            debugDescription: "Expected to decode Array<Any> but found \(topValue.debugDataTypeDescription) instead."
         ))
     }
 
@@ -490,9 +490,18 @@ private struct _JSONDecoder: Decoder {
 
     @inline(never)
     func createTypeMismatchError(type: Any.Type, for path: [CodingKey], value: JSON) -> DecodingError {
+        let typeName: String
+        if type == Bool.self { typeName = "Bool" }
+        else if type == Double.self { typeName = "Double" }
+        else if type == String.self { typeName = "String" }
+        else if type == Int.self { typeName = "Int" }
+        else if type == Float.self { typeName = "Float" }
+        else if type == [String: Any].self { typeName = "Dictionary<String, Any>" }
+        else if type == [Any].self { typeName = "Array<Any>" }
+        else { typeName = "\(type)" }
         return DecodingError.typeMismatch(type, .init(
             codingPath: path,
-            debugDescription: "Expected to decode \(type) but found \(value.debugDataTypeDescription) instead."
+            debugDescription: "Expected to decode \(typeName) but found \(value.debugDataTypeDescription) instead."
         ))
     }
 
@@ -1596,11 +1605,10 @@ private struct DefaultKeyedDecodingContainer<K: CodingKey>: KeyedDecodingContain
         var iter = yyjson_obj_iter()
         guard yyjson_obj_iter_init(objectPtr, &iter) else { return result }
         let objSize = Int(yyjson_obj_size(objectPtr))
+        if objSize == 0 { return result }
         result.reserveCapacity(objSize)
-        var seen = Set<String>()
-        seen.reserveCapacity(objSize)
-        while let keyPtr = yyjson_obj_iter_next(&iter) {
-            if let keyCStr = yyjson_get_str(keyPtr) {
+        if objSize == 1 {
+            if let keyPtr = yyjson_obj_iter_next(&iter), let keyCStr = yyjson_get_str(keyPtr) {
                 let len = yyjson_get_len(keyPtr)
                 let keyStr = String(
                     decoding: UnsafeBufferPointer(
@@ -1609,8 +1617,53 @@ private struct DefaultKeyedDecodingContainer<K: CodingKey>: KeyedDecodingContain
                     ),
                     as: UTF8.self
                 )
-                if seen.insert(keyStr).inserted, let k = K(stringValue: keyStr) {
+                if let k = K(stringValue: keyStr) {
                     result.append(k)
+                }
+            }
+            return result
+        }
+        var bloom: UInt64 = 0
+        var seen: Set<String>? = nil
+        while let keyPtr = yyjson_obj_iter_next(&iter) {
+            if let keyCStr = yyjson_get_str(keyPtr) {
+                let len = yyjson_get_len(keyPtr)
+                let rawBytes = UnsafeRawPointer(keyCStr).assumingMemoryBound(to: UInt8.self)
+                let keyStr = String(
+                    decoding: UnsafeBufferPointer(start: rawBytes, count: len),
+                    as: UTF8.self
+                )
+                if seen != nil {
+                    if seen!.insert(keyStr).inserted, let k = K(stringValue: keyStr) {
+                        result.append(k)
+                    }
+                } else {
+                    var h: UInt64 = 0xcbf29ce484222325
+                    var i = 0
+                    while i < len {
+                        h = (h ^ UInt64(rawBytes[i])) &* 0x100000001b3
+                        i &+= 1
+                    }
+                    let mask: UInt64 = (1 &<< (h & 63)) | (1 &<< ((h &>> 6) & 63))
+                    if (bloom & mask) == mask {
+                        var dup = false
+                        for existing in result where existing.stringValue == keyStr {
+                            dup = true
+                            break
+                        }
+                        if dup { continue }
+                        if result.count >= 16 {
+                            var s = Set<String>(minimumCapacity: objSize)
+                            for existing in result { s.insert(existing.stringValue) }
+                            s.insert(keyStr)
+                            seen = s
+                        }
+                    } else {
+                        bloom |= mask
+                    }
+                    if let k = K(stringValue: keyStr) {
+                        result.append(k)
+                    }
                 }
             }
         }

@@ -86,17 +86,14 @@ private struct _RawEncodeBuffer {
     var buffer: UnsafeMutablePointer<UInt8>
     var capacity: Int
     var count: Int = 0
-    var ownsBuffer: Bool = true
+    var ownsBuffer: Bool
     let escapeSlashes: Bool
 
     @inline(__always)
-    init(initialCapacity: Int = 512, escapeSlashes: Bool) {
-        let cap = max(256, initialCapacity)
-        guard let raw = malloc(cap) else {
-            fatalError("ReerJSON failed to allocate \(cap) bytes")
-        }
-        self.buffer = raw.assumingMemoryBound(to: UInt8.self)
-        self.capacity = cap
+    init(stackBuffer: UnsafeMutablePointer<UInt8>, capacity: Int, escapeSlashes: Bool) {
+        self.buffer = stackBuffer
+        self.capacity = capacity
+        self.ownsBuffer = false
         self.escapeSlashes = escapeSlashes
     }
 
@@ -112,11 +109,13 @@ private struct _RawEncodeBuffer {
 
     @inline(__always)
     mutating func finishData() -> Data {
-        guard ownsBuffer else { return Data() }
-        ownsBuffer = false
-        let ptr = buffer
         let len = count
         count = 0
+        if !ownsBuffer {
+            return Data(bytes: buffer, count: len)
+        }
+        ownsBuffer = false
+        let ptr = buffer
         capacity = 0
         return Data(bytesNoCopy: ptr, count: len, deallocator: .free)
     }
@@ -135,7 +134,19 @@ private struct _RawEncodeBuffer {
         if newCap < minCapacity {
             newCap = minCapacity &+ (minCapacity &>> 1)
         }
-        if newCap < 512 { newCap = 512 }
+        if newCap < 2048 { newCap = 2048 }
+        if !ownsBuffer {
+            guard let raw = malloc(newCap) else {
+                fatalError("ReerJSON failed to allocate \(newCap) bytes")
+            }
+            if count > 0 {
+                memcpy(raw, buffer, count)
+            }
+            buffer = raw.assumingMemoryBound(to: UInt8.self)
+            capacity = newCap
+            ownsBuffer = true
+            return
+        }
         guard let raw = realloc(buffer, newCap) else {
             fatalError("ReerJSON failed to grow buffer to \(newCap) bytes")
         }
@@ -725,6 +736,8 @@ private struct _DirectEncodingState {
 
     @inline(__always)
     init(
+        stackRawBuffer: UnsafeMutablePointer<UInt8>,
+        stackRawCapacity: Int,
         optionsPtr: UnsafePointer<ReerJSONEncoder.Options>,
         escapeSlashes: Bool,
         scopes: UnsafeMutablePointer<_ScopeMeta>,
@@ -732,7 +745,7 @@ private struct _DirectEncodingState {
         keyCapacity: Int32,
         overflowPathPtr: UnsafeMutablePointer<[_EncodePathStep]>
     ) {
-        self.raw = _RawEncodeBuffer(initialCapacity: 512, escapeSlashes: escapeSlashes)
+        self.raw = _RawEncodeBuffer(stackBuffer: stackRawBuffer, capacity: stackRawCapacity, escapeSlashes: escapeSlashes)
         self.optionsPtr = optionsPtr
         if case .useDefaultKeys = optionsPtr.pointee.keyEncodingStrategy {
             self.useDefaultKeys = true
@@ -2173,51 +2186,55 @@ enum DirectJSONEncoder {
         var overflowPath: [_EncodePathStep] = []
         return try withUnsafePointer(to: &optionsCopy) { optionsPtr in
             try withUnsafeMutablePointer(to: &overflowPath) { overflowPtr in
-                try withUnsafeTemporaryAllocation(of: _ScopeMeta.self, capacity: _maxDirectDepth) { scopeBuf in
-                    try withUnsafeTemporaryAllocation(of: _KeyFingerprint.self, capacity: _inlineKeyCapacity) { keyBuf in
-                        var state = _DirectEncodingState(
-                            optionsPtr: optionsPtr,
-                            escapeSlashes: escapeSlashes,
-                            scopes: scopeBuf.baseAddress!,
-                            keyEntries: keyBuf.baseAddress!,
-                            keyCapacity: Int32(_inlineKeyCapacity),
-                            overflowPathPtr: overflowPtr
-                        )
-                        defer { state.deallocate() }
+                try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 512) { rawStackBuf in
+                    try withUnsafeTemporaryAllocation(of: _ScopeMeta.self, capacity: _maxDirectDepth) { scopeBuf in
+                        try withUnsafeTemporaryAllocation(of: _KeyFingerprint.self, capacity: _inlineKeyCapacity) { keyBuf in
+                            var state = _DirectEncodingState(
+                                stackRawBuffer: rawStackBuf.baseAddress!,
+                                stackRawCapacity: 512,
+                                optionsPtr: optionsPtr,
+                                escapeSlashes: escapeSlashes,
+                                scopes: scopeBuf.baseAddress!,
+                                keyEntries: keyBuf.baseAddress!,
+                                keyCapacity: Int32(_inlineKeyCapacity),
+                                overflowPathPtr: overflowPtr
+                            )
+                            defer { state.deallocate() }
 
-                        try withUnsafeMutablePointer(to: &state) { ptr in
-                            if T.self == Date.self || T.self == Data.self || T.self == URL.self || T.self == Decimal.self
-                                || T.self == [Double].self || T.self == [[Double]].self || T.self == [[[Double]]].self
-                                || T.self == [String].self || T.self == [Int].self || T.self == [Bool].self
-                                || T.self == [String: Int].self || T.self == [String: String].self
-                                || T.self == [String: Double].self || T.self == [String: Bool].self
-                                || T.self == [String: Int64].self || T.self == [String: [Int64]].self
-                                || T.self == [String: [Int]].self || T.self == [String: [String]].self
-                                || (!ptr.pointee.useDefaultKeys && T.self is _DirectStringDictionaryEncodable.Type) {
-                                ptr.pointee.scopes[0].kind = _ScopeMeta.kindSingleValue
-                                try ptr.pointee.encodeValue(value)
-                            } else {
-                                try value.encode(to: _DirectEncoder(state: ptr, scopeDepth: 0))
+                            try withUnsafeMutablePointer(to: &state) { ptr in
+                                if T.self == Date.self || T.self == Data.self || T.self == URL.self || T.self == Decimal.self
+                                    || T.self == [Double].self || T.self == [[Double]].self || T.self == [[[Double]]].self
+                                    || T.self == [String].self || T.self == [Int].self || T.self == [Bool].self
+                                    || T.self == [String: Int].self || T.self == [String: String].self
+                                    || T.self == [String: Double].self || T.self == [String: Bool].self
+                                    || T.self == [String: Int64].self || T.self == [String: [Int64]].self
+                                    || T.self == [String: [Int]].self || T.self == [String: [String]].self
+                                    || (!ptr.pointee.useDefaultKeys && T.self is _DirectStringDictionaryEncodable.Type) {
+                                    ptr.pointee.scopes[0].kind = _ScopeMeta.kindSingleValue
+                                    try ptr.pointee.encodeValue(value)
+                                } else {
+                                    try value.encode(to: _DirectEncoder(state: ptr, scopeDepth: 0))
+                                }
                             }
-                        }
 
-                        if _slowPath(state.needsFallback) {
-                            throw _EncoderFallbackError.fallbackToDOM
-                        }
+                            if _slowPath(state.needsFallback) {
+                                throw _EncoderFallbackError.fallbackToDOM
+                            }
 
-                        let rootKind = state.scopes[0].kind
-                        if rootKind == _ScopeMeta.kindObject {
-                            state.raw.writeByte(0x7D) // '}'
-                        } else if rootKind == _ScopeMeta.kindArray {
-                            state.raw.writeByte(0x5D) // ']'
-                        } else if rootKind == _ScopeMeta.kindNone {
-                            throw EncodingError.invalidValue(value, EncodingError.Context(
-                                codingPath: [],
-                                debugDescription: "Top-level \(T.self) did not encode any values."
-                            ))
-                        }
+                            let rootKind = state.scopes[0].kind
+                            if rootKind == _ScopeMeta.kindObject {
+                                state.raw.writeByte(0x7D) // '}'
+                            } else if rootKind == _ScopeMeta.kindArray {
+                                state.raw.writeByte(0x5D) // ']'
+                            } else if rootKind == _ScopeMeta.kindNone {
+                                throw EncodingError.invalidValue(value, EncodingError.Context(
+                                    codingPath: [],
+                                    debugDescription: "Top-level \(T.self) did not encode any values."
+                                ))
+                            }
 
-                        return state.raw.finishData()
+                            return state.raw.finishData()
+                        }
                     }
                 }
             }

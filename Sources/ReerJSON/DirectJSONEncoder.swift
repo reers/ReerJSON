@@ -90,7 +90,7 @@ private struct _RawEncodeBuffer {
     let escapeSlashes: Bool
 
     @inline(__always)
-    init(initialCapacity: Int = 4096, escapeSlashes: Bool) {
+    init(initialCapacity: Int = 512, escapeSlashes: Bool) {
         let cap = max(256, initialCapacity)
         guard let raw = malloc(cap) else {
             fatalError("ReerJSON failed to allocate \(cap) bytes")
@@ -658,10 +658,11 @@ private struct _RawEncodeBuffer {
     }
 }
 
-// MARK: - Scope & Duplicate Key Tracking (Stack-Allocated, Zero Heap)
+// MARK: - Scope & Duplicate Key Tracking (Stack-Allocated, Zero Heap on Fast Path)
 
-private let _maxDirectDepth = 64
-private let _maxTrackedKeys = 256
+private let _maxDirectDepth = 32
+private let _inlineKeyCapacity = 64
+private let _wideObjectThreshold: Int32 = 32
 
 private struct _ScopeMeta {
     static let kindNone: UInt8 = 0
@@ -684,12 +685,18 @@ private struct _KeyFingerprint {
     var length: UInt32
 }
 
+private struct _WideKeyBucket {
+    var hash: UInt64
+    var offset: UInt32
+    var length: UInt32 // 0xFFFF_FFFF means empty slot
+}
+
 private enum _EncodePathStep {
     case key(any CodingKey)
     case index(Int)
 }
 
-// MARK: - Direct Encoding State
+// MARK: - Direct Encoding State (100% Bitwise-Trivial POD)
 
 private struct _DirectEncodingState {
     var raw: _RawEncodeBuffer
@@ -699,11 +706,18 @@ private struct _DirectEncodingState {
     let hasInt128: Bool
 
     let scopes: UnsafeMutablePointer<_ScopeMeta>
-    let keyEntries: UnsafeMutablePointer<_KeyFingerprint>
+    var keyEntries: UnsafeMutablePointer<_KeyFingerprint>
+    var keyCapacity: Int32
+    var ownsKeyEntries: Bool = false
     var keyTop: Int32 = 0
     var currentDepth: Int = 0
 
-    let inlinePath: UnsafeMutablePointer<_EncodePathStep>
+    // Lazy open-addressed hash table for wide objects (> 32 keys), allocated only on demand.
+    var wideTable: UnsafeMutablePointer<_WideKeyBucket>? = nil
+    var wideTableCap: Int = 0
+    var wideTableOwnerDepth: Int = -1
+    var wideTableKeyStart: Int32 = 0
+
     var pathDepth: Int = 0
     let overflowPathPtr: UnsafeMutablePointer<[_EncodePathStep]>
 
@@ -715,10 +729,10 @@ private struct _DirectEncodingState {
         escapeSlashes: Bool,
         scopes: UnsafeMutablePointer<_ScopeMeta>,
         keyEntries: UnsafeMutablePointer<_KeyFingerprint>,
-        inlinePath: UnsafeMutablePointer<_EncodePathStep>,
+        keyCapacity: Int32,
         overflowPathPtr: UnsafeMutablePointer<[_EncodePathStep]>
     ) {
-        self.raw = _RawEncodeBuffer(initialCapacity: 4096, escapeSlashes: escapeSlashes)
+        self.raw = _RawEncodeBuffer(initialCapacity: 512, escapeSlashes: escapeSlashes)
         self.optionsPtr = optionsPtr
         if case .useDefaultKeys = optionsPtr.pointee.keyEncodingStrategy {
             self.useDefaultKeys = true
@@ -733,17 +747,27 @@ private struct _DirectEncodingState {
         }
         self.scopes = scopes
         self.keyEntries = keyEntries
-        self.inlinePath = inlinePath
+        self.keyCapacity = keyCapacity
         self.overflowPathPtr = overflowPathPtr
         self.scopes[0] = _ScopeMeta()
     }
 
+    @inline(__always)
     mutating func deallocate() {
         raw.deallocate()
-        let n = min(pathDepth, _maxDirectDepth)
-        if n > 0 { inlinePath.deinitialize(count: n) }
-        pathDepth = 0
-        overflowPathPtr.pointee.removeAll(keepingCapacity: false)
+        if _slowPath(ownsKeyEntries) {
+            free(keyEntries)
+            ownsKeyEntries = false
+        }
+        if _slowPath(wideTable != nil) {
+            free(wideTable)
+            wideTable = nil
+            wideTableCap = 0
+        }
+        if _slowPath(pathDepth > 0) {
+            pathDepth = 0
+            overflowPathPtr.pointee.removeAll(keepingCapacity: false)
+        }
     }
 
     @inline(__always)
@@ -754,35 +778,20 @@ private struct _DirectEncodingState {
 
     @inline(__always)
     mutating func pushKey(_ key: any CodingKey) {
-        let d = pathDepth
-        if d < _maxDirectDepth {
-            inlinePath.advanced(by: d).initialize(to: .key(key))
-        } else {
-            overflowPathPtr.pointee.append(.key(key))
-        }
-        pathDepth = d &+ 1
+        overflowPathPtr.pointee.append(.key(key))
+        pathDepth &+= 1
     }
 
     @inline(__always)
     mutating func pushIndex(_ index: Int) {
-        let d = pathDepth
-        if d < _maxDirectDepth {
-            inlinePath.advanced(by: d).initialize(to: .index(index))
-        } else {
-            overflowPathPtr.pointee.append(.index(index))
-        }
-        pathDepth = d &+ 1
+        overflowPathPtr.pointee.append(.index(index))
+        pathDepth &+= 1
     }
 
     @inline(__always)
     mutating func popPath() {
-        let d = pathDepth &- 1
-        pathDepth = d
-        if d < _maxDirectDepth {
-            inlinePath.advanced(by: d).deinitialize(count: 1)
-        } else {
-            overflowPathPtr.pointee.removeLast()
-        }
+        pathDepth &-= 1
+        overflowPathPtr.pointee.removeLast()
     }
 
     @inline(never)
@@ -807,26 +816,127 @@ private struct _DirectEncodingState {
         } else {
             let total = pathDepth
             result.reserveCapacity(total + (key != nil ? 1 : 0))
-            let inlineCount = min(total, _maxDirectDepth)
-            var i = 0
-            while i < inlineCount {
-                switch inlinePath[i] {
+            for step in overflowPathPtr.pointee {
+                switch step {
                 case .key(let k): result.append(k)
                 case .index(let idx): result.append(_CodingKey(index: idx))
-                }
-                i &+= 1
-            }
-            if total > _maxDirectDepth {
-                for step in overflowPathPtr.pointee {
-                    switch step {
-                    case .key(let k): result.append(k)
-                    case .index(let idx): result.append(_CodingKey(index: idx))
-                    }
                 }
             }
         }
         if let key { result.append(key) }
         return result
+    }
+
+    @inline(never)
+    private mutating func growKeyEntries() {
+        let oldCap = Int(keyCapacity)
+        let newCap = max(oldCap &* 2, 256)
+        let byteSize = newCap &* MemoryLayout<_KeyFingerprint>.stride
+        guard let mem = malloc(byteSize) else {
+            fatalError("ReerJSON failed to grow keyEntries")
+        }
+        let newPtr = mem.assumingMemoryBound(to: _KeyFingerprint.self)
+        memcpy(newPtr, keyEntries, Int(keyTop) &* MemoryLayout<_KeyFingerprint>.stride)
+        if ownsKeyEntries {
+            free(keyEntries)
+        }
+        keyEntries = newPtr
+        keyCapacity = Int32(newCap)
+        ownsKeyEntries = true
+    }
+
+    @inline(__always)
+    private static func hashKeyBytes(_ ptr: UnsafePointer<UInt8>, len: Int) -> UInt64 {
+        var h: UInt64 = 0xCBF2_9CE4_8422_2325
+        var i = 0
+        while i < len {
+            h ^= UInt64(ptr[i])
+            h &*= 0x0000_0100_0000_01B3
+            i &+= 1
+        }
+        return h ^ (h &>> 33)
+    }
+
+    @inline(never)
+    private mutating func verifyAndInsertWideKey(
+        scopeDepth: Int,
+        meta: UnsafeMutablePointer<_ScopeMeta>,
+        keyStart: Int,
+        keyLen: Int
+    ) throws {
+        let count = Int(meta.pointee.keyCount)
+        let needCap = max(128, (count &+ 2) &* 2)
+        if wideTableOwnerDepth != scopeDepth || wideTableKeyStart != meta.pointee.keyStart || wideTable == nil {
+            // Build fresh open-addressed table from existing keys in this scope
+            var cap = 128
+            while cap < needCap { cap &<<= 1 }
+            if wideTable == nil || wideTableCap < cap {
+                if let old = wideTable { free(old) }
+                guard let mem = malloc(cap &* MemoryLayout<_WideKeyBucket>.stride) else {
+                    fatalError("ReerJSON failed to allocate wide key table")
+                }
+                wideTable = mem.assumingMemoryBound(to: _WideKeyBucket.self)
+                wideTableCap = cap
+            }
+            let tbl = wideTable!
+            let mask = wideTableCap &- 1
+            for i in 0..<wideTableCap {
+                tbl[i].length = 0xFFFF_FFFF
+            }
+            let startIdx = Int(meta.pointee.keyStart)
+            let endIdx = startIdx &+ count
+            var j = startIdx
+            while j < endIdx {
+                let e = keyEntries[j]
+                let eh = Self.hashKeyBytes(raw.buffer.advanced(by: Int(e.offset)), len: Int(e.length))
+                var slot = Int(truncatingIfNeeded: eh) & mask
+                while tbl[slot].length != 0xFFFF_FFFF {
+                    slot = (slot &+ 1) & mask
+                }
+                tbl[slot] = _WideKeyBucket(hash: eh, offset: e.offset, length: e.length)
+                j &+= 1
+            }
+            wideTableOwnerDepth = scopeDepth
+            wideTableKeyStart = meta.pointee.keyStart
+        } else if (count &+ 1) &* 2 > wideTableCap {
+            // Rehash into larger table
+            let oldTbl = wideTable!
+            let oldCap = wideTableCap
+            let newCap = oldCap &<< 1
+            guard let mem = malloc(newCap &* MemoryLayout<_WideKeyBucket>.stride) else {
+                fatalError("ReerJSON failed to grow wide key table")
+            }
+            let newTbl = mem.assumingMemoryBound(to: _WideKeyBucket.self)
+            for i in 0..<newCap { newTbl[i].length = 0xFFFF_FFFF }
+            let mask = newCap &- 1
+            for i in 0..<oldCap where oldTbl[i].length != 0xFFFF_FFFF {
+                let b = oldTbl[i]
+                var slot = Int(truncatingIfNeeded: b.hash) & mask
+                while newTbl[slot].length != 0xFFFF_FFFF {
+                    slot = (slot &+ 1) & mask
+                }
+                newTbl[slot] = b
+            }
+            free(oldTbl)
+            wideTable = newTbl
+            wideTableCap = newCap
+        }
+
+        let tbl = wideTable!
+        let mask = wideTableCap &- 1
+        let h = Self.hashKeyBytes(raw.buffer.advanced(by: keyStart), len: keyLen)
+        var slot = Int(truncatingIfNeeded: h) & mask
+        while tbl[slot].length != 0xFFFF_FFFF {
+            let b = tbl[slot]
+            if b.hash == h && Int(b.length) == keyLen {
+                if keyLen == 0 || memcmp(raw.buffer.advanced(by: Int(b.offset)), raw.buffer.advanced(by: keyStart), keyLen) == 0 {
+                    needsFallback = true
+                    throw _EncoderFallbackError.fallbackToDOM
+                }
+            }
+            slot = (slot &+ 1) & mask
+        }
+        tbl[slot] = _WideKeyBucket(hash: h, offset: UInt32(keyStart), length: UInt32(keyLen))
     }
 
     @inline(__always)
@@ -844,26 +954,29 @@ private struct _DirectEncodingState {
         raw.writeKeyElement(keyString, leadingComma: leadingComma)
         let keyLen = (raw.count &- 2) &- keyStart
 
-        // Fast 2-bit 64-bit bloom filter over the just-written UTF-8 bytes in L1 cache.
-        let b = raw.buffer
-        let b0: UInt = keyLen > 0 ? UInt(b[keyStart]) : 0
-        let b1: UInt = keyLen > 0 ? UInt(b[keyStart &+ keyLen &- 1]) : 0
-        let bMid: UInt = keyLen > 2 ? UInt(b[keyStart &+ (keyLen &>> 1)]) : b0
-        let uLen = UInt(bitPattern: keyLen)
-        let h1 = ((uLen &* 31) ^ (b0 &* 17) ^ b1) & 63
-        let h2 = ((uLen &* 13) ^ (bMid &* 29) ^ (b1 &<< 3)) & 63
-        let mask = (UInt64(1) &<< h1) | (UInt64(1) &<< h2)
+        if _fastPath(meta.pointee.keyCount < _wideObjectThreshold) {
+            // Fast 2-bit 64-bit bloom filter over the just-written UTF-8 bytes in L1 cache.
+            let b = raw.buffer
+            let b0: UInt = keyLen > 0 ? UInt(b[keyStart]) : 0
+            let b1: UInt = keyLen > 0 ? UInt(b[keyStart &+ keyLen &- 1]) : 0
+            let bMid: UInt = keyLen > 2 ? UInt(b[keyStart &+ (keyLen &>> 1)]) : b0
+            let uLen = UInt(bitPattern: keyLen)
+            let h1 = ((uLen &* 31) ^ (b0 &* 17) ^ b1) & 63
+            let h2 = ((uLen &* 13) ^ (bMid &* 29) ^ (b1 &<< 3)) & 63
+            let mask = (UInt64(1) &<< h1) | (UInt64(1) &<< h2)
 
-        let prevBloom = meta.pointee.bloom
-        if _slowPath((prevBloom & mask) == mask) {
-            try verifyNotDuplicateKey(meta: meta, keyStart: keyStart, keyLen: keyLen)
+            let prevBloom = meta.pointee.bloom
+            if _slowPath((prevBloom & mask) == mask) {
+                try verifyNotDuplicateKey(meta: meta, keyStart: keyStart, keyLen: keyLen)
+            }
+            meta.pointee.bloom = prevBloom | mask
+        } else {
+            try verifyAndInsertWideKey(scopeDepth: scopeDepth, meta: meta, keyStart: keyStart, keyLen: keyLen)
         }
-        meta.pointee.bloom = prevBloom | mask
 
         let top = Int(keyTop)
-        if _slowPath(top >= _maxTrackedKeys) {
-            needsFallback = true
-            throw _EncoderFallbackError.fallbackToDOM
+        if _slowPath(top >= Int(keyCapacity)) {
+            growKeyEntries()
         }
         keyEntries[top] = _KeyFingerprint(offset: UInt32(keyStart), length: UInt32(keyLen))
         keyTop = Int32(top &+ 1)
@@ -987,6 +1100,12 @@ private struct _DirectEncodingState {
             try encodeSpecialScalar(value, additionalKey: key)
             return
         }
+        if T.self == [String: Int].self || T.self == [String: String].self || T.self == [String: Double].self
+            || T.self == [String: Bool].self || T.self == [String: Int64].self
+            || T.self == [String: [Int64]].self || T.self == [String: [Int]].self || T.self == [String: [String]].self {
+            try encodeFastDict(value, additionalKey: key)
+            return
+        }
         #if compiler(>=6.0)
         if hasInt128 {
             if #available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, visionOS 2.0, *) {
@@ -1032,6 +1151,12 @@ private struct _DirectEncodingState {
         }
         if T.self == Date.self || T.self == Data.self || T.self == URL.self || T.self == Decimal.self {
             try encodeSpecialScalar(value, additionalKey: _CodingKey(index: index))
+            return
+        }
+        if T.self == [String: Int].self || T.self == [String: String].self || T.self == [String: Double].self
+            || T.self == [String: Bool].self || T.self == [String: Int64].self
+            || T.self == [String: [Int64]].self || T.self == [String: [Int]].self || T.self == [String: [String]].self {
+            try encodeFastDict(value, additionalKey: _CodingKey(index: index))
             return
         }
         #if compiler(>=6.0)
@@ -1081,6 +1206,12 @@ private struct _DirectEncodingState {
             try encodeSpecialScalar(value, additionalKey: fallbackKey)
             return
         }
+        if T.self == [String: Int].self || T.self == [String: String].self || T.self == [String: Double].self
+            || T.self == [String: Bool].self || T.self == [String: Int64].self
+            || T.self == [String: [Int64]].self || T.self == [String: [Int]].self || T.self == [String: [String]].self {
+            try encodeFastDict(value, additionalKey: fallbackKey)
+            return
+        }
         #if compiler(>=6.0)
         if hasInt128 {
             if #available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, visionOS 2.0, *) {
@@ -1124,6 +1255,72 @@ private struct _DirectEncodingState {
     }
 
     @inline(never)
+    private mutating func encodeFastDict<T: Encodable>(_ value: T, additionalKey: (any CodingKey)?) throws {
+        raw.writeByte(0x7B) // '{'
+        var first = true
+        if T.self == [String: Int].self {
+            let dict = value as! [String: Int]
+            raw.ensureCapacity(dict.count &* 12 &+ 2)
+            for (k, v) in dict {
+                raw.writeKeyElement(k, leadingComma: !first)
+                first = false
+                raw.writeInt64(Int64(v))
+            }
+        } else if T.self == [String: String].self {
+            let dict = value as! [String: String]
+            for (k, v) in dict {
+                raw.writeKeyElement(k, leadingComma: !first)
+                first = false
+                raw.writeString(v)
+            }
+        } else if T.self == [String: Double].self {
+            let dict = value as! [String: Double]
+            for (k, v) in dict {
+                raw.writeKeyElement(k, leadingComma: !first)
+                first = false
+                try encodeDouble(v, additionalKey: _CodingKey(stringValue: k))
+            }
+        } else if T.self == [String: Bool].self {
+            let dict = value as! [String: Bool]
+            for (k, v) in dict {
+                raw.writeKeyElement(k, leadingComma: !first)
+                first = false
+                raw.writeBool(v)
+            }
+        } else if T.self == [String: Int64].self {
+            let dict = value as! [String: Int64]
+            raw.ensureCapacity(dict.count &* 12 &+ 2)
+            for (k, v) in dict {
+                raw.writeKeyElement(k, leadingComma: !first)
+                first = false
+                raw.writeInt64(v)
+            }
+        } else if T.self == [String: [Int64]].self {
+            let dict = value as! [String: [Int64]]
+            for (k, v) in dict {
+                raw.writeKeyElement(k, leadingComma: !first)
+                first = false
+                encodeInt64Array(v)
+            }
+        } else if T.self == [String: [Int]].self {
+            let dict = value as! [String: [Int]]
+            for (k, v) in dict {
+                raw.writeKeyElement(k, leadingComma: !first)
+                first = false
+                encodeIntArray(v)
+            }
+        } else if T.self == [String: [String]].self {
+            let dict = value as! [String: [String]]
+            for (k, v) in dict {
+                raw.writeKeyElement(k, leadingComma: !first)
+                first = false
+                encodeStringArray(v)
+            }
+        }
+        raw.writeByte(0x7D) // '}'
+    }
+
+    @inline(never)
     private mutating func encodeSpecialScalar<T: Encodable>(_ value: T, additionalKey: (any CodingKey)?) throws {
         if T.self == Date.self { try encodeDate(value as! Date, additionalKey: additionalKey); return }
         if T.self == Data.self { try encodeData(value as! Data, additionalKey: additionalKey); return }
@@ -1153,6 +1350,9 @@ private struct _DirectEncodingState {
         )
 
         defer {
+            if _slowPath(wideTableOwnerDepth == nextDepth) {
+                wideTableOwnerDepth = -1
+            }
             keyTop = savedKeyTop
             currentDepth = savedDepth
         }
@@ -1974,48 +2174,50 @@ enum DirectJSONEncoder {
         return try withUnsafePointer(to: &optionsCopy) { optionsPtr in
             try withUnsafeMutablePointer(to: &overflowPath) { overflowPtr in
                 try withUnsafeTemporaryAllocation(of: _ScopeMeta.self, capacity: _maxDirectDepth) { scopeBuf in
-                    try withUnsafeTemporaryAllocation(of: _KeyFingerprint.self, capacity: _maxTrackedKeys) { keyBuf in
-                        try withUnsafeTemporaryAllocation(of: _EncodePathStep.self, capacity: _maxDirectDepth) { pathBuf in
-                            var state = _DirectEncodingState(
-                                optionsPtr: optionsPtr,
-                                escapeSlashes: escapeSlashes,
-                                scopes: scopeBuf.baseAddress!,
-                                keyEntries: keyBuf.baseAddress!,
-                                inlinePath: pathBuf.baseAddress!,
-                                overflowPathPtr: overflowPtr
-                            )
-                            defer { state.deallocate() }
+                    try withUnsafeTemporaryAllocation(of: _KeyFingerprint.self, capacity: _inlineKeyCapacity) { keyBuf in
+                        var state = _DirectEncodingState(
+                            optionsPtr: optionsPtr,
+                            escapeSlashes: escapeSlashes,
+                            scopes: scopeBuf.baseAddress!,
+                            keyEntries: keyBuf.baseAddress!,
+                            keyCapacity: Int32(_inlineKeyCapacity),
+                            overflowPathPtr: overflowPtr
+                        )
+                        defer { state.deallocate() }
 
-                            try withUnsafeMutablePointer(to: &state) { ptr in
-                                if T.self == Date.self || T.self == Data.self || T.self == URL.self || T.self == Decimal.self
-                                    || T.self == [Double].self || T.self == [[Double]].self || T.self == [[[Double]]].self
-                                    || T.self == [String].self || T.self == [Int].self || T.self == [Bool].self
-                                    || (!ptr.pointee.useDefaultKeys && T.self is _DirectStringDictionaryEncodable.Type) {
-                                    ptr.pointee.scopes[0].kind = _ScopeMeta.kindSingleValue
-                                    try ptr.pointee.encodeValue(value)
-                                } else {
-                                    try value.encode(to: _DirectEncoder(state: ptr, scopeDepth: 0))
-                                }
+                        try withUnsafeMutablePointer(to: &state) { ptr in
+                            if T.self == Date.self || T.self == Data.self || T.self == URL.self || T.self == Decimal.self
+                                || T.self == [Double].self || T.self == [[Double]].self || T.self == [[[Double]]].self
+                                || T.self == [String].self || T.self == [Int].self || T.self == [Bool].self
+                                || T.self == [String: Int].self || T.self == [String: String].self
+                                || T.self == [String: Double].self || T.self == [String: Bool].self
+                                || T.self == [String: Int64].self || T.self == [String: [Int64]].self
+                                || T.self == [String: [Int]].self || T.self == [String: [String]].self
+                                || (!ptr.pointee.useDefaultKeys && T.self is _DirectStringDictionaryEncodable.Type) {
+                                ptr.pointee.scopes[0].kind = _ScopeMeta.kindSingleValue
+                                try ptr.pointee.encodeValue(value)
+                            } else {
+                                try value.encode(to: _DirectEncoder(state: ptr, scopeDepth: 0))
                             }
-
-                            if _slowPath(state.needsFallback) {
-                                throw _EncoderFallbackError.fallbackToDOM
-                            }
-
-                            let rootKind = state.scopes[0].kind
-                            if rootKind == _ScopeMeta.kindObject {
-                                state.raw.writeByte(0x7D) // '}'
-                            } else if rootKind == _ScopeMeta.kindArray {
-                                state.raw.writeByte(0x5D) // ']'
-                            } else if rootKind == _ScopeMeta.kindNone {
-                                throw EncodingError.invalidValue(value, EncodingError.Context(
-                                    codingPath: [],
-                                    debugDescription: "Top-level \(T.self) did not encode any values."
-                                ))
-                            }
-
-                            return state.raw.finishData()
                         }
+
+                        if _slowPath(state.needsFallback) {
+                            throw _EncoderFallbackError.fallbackToDOM
+                        }
+
+                        let rootKind = state.scopes[0].kind
+                        if rootKind == _ScopeMeta.kindObject {
+                            state.raw.writeByte(0x7D) // '}'
+                        } else if rootKind == _ScopeMeta.kindArray {
+                            state.raw.writeByte(0x5D) // ']'
+                        } else if rootKind == _ScopeMeta.kindNone {
+                            throw EncodingError.invalidValue(value, EncodingError.Context(
+                                codingPath: [],
+                                debugDescription: "Top-level \(T.self) did not encode any values."
+                            ))
+                        }
+
+                        return state.raw.finishData()
                     }
                 }
             }

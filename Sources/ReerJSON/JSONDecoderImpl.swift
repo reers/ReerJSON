@@ -41,8 +41,8 @@ private enum _PathStep {
     case index(Int)
 }
 
-private let _inlinePathCapacity = 64
-private let _inlineIterCapacity = 64
+private let _inlinePathCapacity = 16
+private let _inlineIterCapacity = 16
 
 private struct _DecoderState {
     let optionsPtr: UnsafePointer<ReerJSONDecoder.Options>
@@ -538,6 +538,25 @@ private struct _JSONDecoder: Decoder {
         if !state.pointee.isDefaultKeys, let dictType = type as? StringDecodableDictionary.Type {
             return try unboxDictionary(from: value, as: dictType, additionalKey: additionalKey)
         }
+        // High-frequency dictionary fast paths (single-pass yyjson_obj_iter -> Dictionary, skipping allKeys allocation).
+        if type == [String: Int].self {
+            return try unboxIntDictionary(from: value.pointer, additionalKey: additionalKey) as! T
+        }
+        if type == [String: String].self {
+            return try unboxStringDictionary(from: value.pointer, additionalKey: additionalKey) as! T
+        }
+        if type == [String: Double].self {
+            return try unboxDoubleDictionary(from: value.pointer, additionalKey: additionalKey) as! T
+        }
+        if type == [String: Bool].self {
+            return try unboxBoolDictionary(from: value.pointer, additionalKey: additionalKey) as! T
+        }
+        if type == [String: Int64].self {
+            return try unboxInt64Dictionary(from: value.pointer, additionalKey: additionalKey) as! T
+        }
+        if type == [String: [Int64]].self {
+            return try unboxInt64ArrayDictionary(from: value.pointer, additionalKey: additionalKey) as! T
+        }
         // High-frequency array fast paths (including nested Double arrays for GeoJSON/numeric payloads).
         if type == [Double].self {
             return try unboxDoubleArray(from: value.pointer, additionalKey: additionalKey) as! T
@@ -654,6 +673,259 @@ private struct _JSONDecoder: Decoder {
     }
 
     // MARK: - Specialized Array Fast Paths (Zero Path Allocation, Direct Buffer Fill)
+
+    // MARK: - Bulk Dictionary Fast Paths (Single-Pass yyjson_obj_iter)
+
+    @inline(never)
+    private func unboxIntDictionary(
+        from ptr: UnsafeMutablePointer<yyjson_val>?,
+        additionalKey: (some CodingKey)?
+    ) throws -> [String: Int] {
+        guard yyjson_is_obj(ptr) else {
+            if yyjson_is_null(ptr) {
+                throw DecodingError.valueNotFound([String: Int].self, .init(
+                    codingPath: state.pointee.buildCodingPath(appending: additionalKey),
+                    debugDescription: "Cannot get keyed decoding container -- found null value instead"
+                ))
+            }
+            throw createTypeMismatchError(type: [String: Int].self, for: state.pointee.buildCodingPath(appending: additionalKey), value: JSON(pointer: ptr))
+        }
+        let count = yyjson_obj_size(ptr)
+        if count == 0 { return [:] }
+        var dict = Dictionary<String, Int>(minimumCapacity: count)
+        let json5 = state.pointee.json5
+        var iter = yyjson_obj_iter()
+        yyjson_obj_iter_init(ptr, &iter)
+        while let kPtr = yyjson_obj_iter_next(&iter) {
+            let vPtr = yyjson_obj_iter_get_val(kPtr)
+            guard let keyStr = json5 ? JSON(pointer: kPtr).stringWhenJSON5 : JSON(pointer: kPtr).string else {
+                throw createTypeMismatchError(type: String.self, for: state.pointee.buildCodingPath(appending: additionalKey), value: JSON(pointer: kPtr))
+            }
+            if _fastPath(yyjson_is_sint(vPtr)) {
+                dict[keyStr] = Int(unsafe_yyjson_get_sint(vPtr))
+            } else if _fastPath(yyjson_is_uint(vPtr)) {
+                let u = unsafe_yyjson_get_uint(vPtr)
+                if _fastPath(u <= UInt64(Int.max)) {
+                    dict[keyStr] = Int(u)
+                } else {
+                    if let ak = additionalKey { state.pointee.pushKey(ak) }
+                    defer { if additionalKey != nil { state.pointee.popPath() } }
+                    let jv = JSON(pointer: vPtr)
+                    if let iv: Int = jv.integer() { dict[keyStr] = iv }
+                    else { throw throwIntegerError(jv, expectedType: Int.self, additionalKey: _CodingKey(stringValue: keyStr), additionalIndex: nil, elementIndex: nil) }
+                }
+            } else {
+                if let ak = additionalKey { state.pointee.pushKey(ak) }
+                defer { if additionalKey != nil { state.pointee.popPath() } }
+                let jv = JSON(pointer: vPtr)
+                try checkNotNull(jv, expectedType: Int.self, additionalKey: _CodingKey(stringValue: keyStr))
+                if let iv: Int = jv.integer() { dict[keyStr] = iv }
+                else { throw throwIntegerError(jv, expectedType: Int.self, additionalKey: _CodingKey(stringValue: keyStr), additionalIndex: nil, elementIndex: nil) }
+            }
+        }
+        return dict
+    }
+
+    @inline(never)
+    private func unboxInt64Dictionary(
+        from ptr: UnsafeMutablePointer<yyjson_val>?,
+        additionalKey: (some CodingKey)?
+    ) throws -> [String: Int64] {
+        guard yyjson_is_obj(ptr) else {
+            if yyjson_is_null(ptr) {
+                throw DecodingError.valueNotFound([String: Int64].self, .init(
+                    codingPath: state.pointee.buildCodingPath(appending: additionalKey),
+                    debugDescription: "Cannot get keyed decoding container -- found null value instead"
+                ))
+            }
+            throw createTypeMismatchError(type: [String: Int64].self, for: state.pointee.buildCodingPath(appending: additionalKey), value: JSON(pointer: ptr))
+        }
+        let count = yyjson_obj_size(ptr)
+        if count == 0 { return [:] }
+        var dict = Dictionary<String, Int64>(minimumCapacity: count)
+        let json5 = state.pointee.json5
+        var iter = yyjson_obj_iter()
+        yyjson_obj_iter_init(ptr, &iter)
+        while let kPtr = yyjson_obj_iter_next(&iter) {
+            let vPtr = yyjson_obj_iter_get_val(kPtr)
+            guard let keyStr = json5 ? JSON(pointer: kPtr).stringWhenJSON5 : JSON(pointer: kPtr).string else {
+                throw createTypeMismatchError(type: String.self, for: state.pointee.buildCodingPath(appending: additionalKey), value: JSON(pointer: kPtr))
+            }
+            if _fastPath(yyjson_is_sint(vPtr)) {
+                dict[keyStr] = unsafe_yyjson_get_sint(vPtr)
+            } else if _fastPath(yyjson_is_uint(vPtr)) {
+                let u = unsafe_yyjson_get_uint(vPtr)
+                if _fastPath(u <= UInt64(Int64.max)) {
+                    dict[keyStr] = Int64(u)
+                } else {
+                    if let ak = additionalKey { state.pointee.pushKey(ak) }
+                    defer { if additionalKey != nil { state.pointee.popPath() } }
+                    let jv = JSON(pointer: vPtr)
+                    if let iv: Int64 = jv.integer() { dict[keyStr] = iv }
+                    else { throw throwIntegerError(jv, expectedType: Int64.self, additionalKey: _CodingKey(stringValue: keyStr), additionalIndex: nil, elementIndex: nil) }
+                }
+            } else {
+                if let ak = additionalKey { state.pointee.pushKey(ak) }
+                defer { if additionalKey != nil { state.pointee.popPath() } }
+                let jv = JSON(pointer: vPtr)
+                try checkNotNull(jv, expectedType: Int64.self, additionalKey: _CodingKey(stringValue: keyStr))
+                if let iv: Int64 = jv.integer() { dict[keyStr] = iv }
+                else { throw throwIntegerError(jv, expectedType: Int64.self, additionalKey: _CodingKey(stringValue: keyStr), additionalIndex: nil, elementIndex: nil) }
+            }
+        }
+        return dict
+    }
+
+    @inline(never)
+    private func unboxStringDictionary(
+        from ptr: UnsafeMutablePointer<yyjson_val>?,
+        additionalKey: (some CodingKey)?
+    ) throws -> [String: String] {
+        guard yyjson_is_obj(ptr) else {
+            if yyjson_is_null(ptr) {
+                throw DecodingError.valueNotFound([String: String].self, .init(
+                    codingPath: state.pointee.buildCodingPath(appending: additionalKey),
+                    debugDescription: "Cannot get keyed decoding container -- found null value instead"
+                ))
+            }
+            throw createTypeMismatchError(type: [String: String].self, for: state.pointee.buildCodingPath(appending: additionalKey), value: JSON(pointer: ptr))
+        }
+        let count = yyjson_obj_size(ptr)
+        if count == 0 { return [:] }
+        var dict = Dictionary<String, String>(minimumCapacity: count)
+        let json5 = state.pointee.json5
+        var iter = yyjson_obj_iter()
+        yyjson_obj_iter_init(ptr, &iter)
+        while let kPtr = yyjson_obj_iter_next(&iter) {
+            let vPtr = yyjson_obj_iter_get_val(kPtr)
+            guard let keyStr = json5 ? JSON(pointer: kPtr).stringWhenJSON5 : JSON(pointer: kPtr).string else {
+                throw createTypeMismatchError(type: String.self, for: state.pointee.buildCodingPath(appending: additionalKey), value: JSON(pointer: kPtr))
+            }
+            if _fastPath(yyjson_is_str(vPtr)), let valStr = json5 ? JSON(pointer: vPtr).stringWhenJSON5 : JSON(pointer: vPtr).string {
+                dict[keyStr] = valStr
+            } else {
+                if let ak = additionalKey { state.pointee.pushKey(ak) }
+                defer { if additionalKey != nil { state.pointee.popPath() } }
+                let valJSON = JSON(pointer: vPtr)
+                try checkNotNull(valJSON, expectedType: String.self, additionalKey: _CodingKey(stringValue: keyStr))
+                throw createTypeMismatchError(type: String.self, for: state.pointee.buildCodingPath(appending: _CodingKey(stringValue: keyStr)), value: valJSON)
+            }
+        }
+        return dict
+    }
+
+    @inline(never)
+    private func unboxDoubleDictionary(
+        from ptr: UnsafeMutablePointer<yyjson_val>?,
+        additionalKey: (some CodingKey)?
+    ) throws -> [String: Double] {
+        guard yyjson_is_obj(ptr) else {
+            if yyjson_is_null(ptr) {
+                throw DecodingError.valueNotFound([String: Double].self, .init(
+                    codingPath: state.pointee.buildCodingPath(appending: additionalKey),
+                    debugDescription: "Cannot get keyed decoding container -- found null value instead"
+                ))
+            }
+            throw createTypeMismatchError(type: [String: Double].self, for: state.pointee.buildCodingPath(appending: additionalKey), value: JSON(pointer: ptr))
+        }
+        let count = yyjson_obj_size(ptr)
+        if count == 0 { return [:] }
+        var dict = Dictionary<String, Double>(minimumCapacity: count)
+        let json5 = state.pointee.json5
+        var iter = yyjson_obj_iter()
+        yyjson_obj_iter_init(ptr, &iter)
+        while let kPtr = yyjson_obj_iter_next(&iter) {
+            let vPtr = yyjson_obj_iter_get_val(kPtr)
+            guard let keyStr = json5 ? JSON(pointer: kPtr).stringWhenJSON5 : JSON(pointer: kPtr).string else {
+                throw createTypeMismatchError(type: String.self, for: state.pointee.buildCodingPath(appending: additionalKey), value: JSON(pointer: kPtr))
+            }
+            if _fastPath(yyjson_is_real(vPtr)) {
+                let v = unsafe_yyjson_get_real(vPtr)
+                if _fastPath(v.isFinite || json5) {
+                    dict[keyStr] = v
+                    continue
+                }
+            } else if yyjson_is_sint(vPtr) {
+                dict[keyStr] = Double(unsafe_yyjson_get_sint(vPtr))
+                continue
+            } else if yyjson_is_uint(vPtr) {
+                dict[keyStr] = Double(unsafe_yyjson_get_uint(vPtr))
+                continue
+            }
+            if let ak = additionalKey { state.pointee.pushKey(ak) }
+            defer { if additionalKey != nil { state.pointee.popPath() } }
+            dict[keyStr] = try unboxDouble(from: JSON(pointer: vPtr), additionalKey: _CodingKey(stringValue: keyStr))
+        }
+        return dict
+    }
+
+    @inline(never)
+    private func unboxBoolDictionary(
+        from ptr: UnsafeMutablePointer<yyjson_val>?,
+        additionalKey: (some CodingKey)?
+    ) throws -> [String: Bool] {
+        guard yyjson_is_obj(ptr) else {
+            if yyjson_is_null(ptr) {
+                throw DecodingError.valueNotFound([String: Bool].self, .init(
+                    codingPath: state.pointee.buildCodingPath(appending: additionalKey),
+                    debugDescription: "Cannot get keyed decoding container -- found null value instead"
+                ))
+            }
+            throw createTypeMismatchError(type: [String: Bool].self, for: state.pointee.buildCodingPath(appending: additionalKey), value: JSON(pointer: ptr))
+        }
+        let count = yyjson_obj_size(ptr)
+        if count == 0 { return [:] }
+        var dict = Dictionary<String, Bool>(minimumCapacity: count)
+        let json5 = state.pointee.json5
+        var iter = yyjson_obj_iter()
+        yyjson_obj_iter_init(ptr, &iter)
+        while let kPtr = yyjson_obj_iter_next(&iter) {
+            let vPtr = yyjson_obj_iter_get_val(kPtr)
+            guard let keyStr = json5 ? JSON(pointer: kPtr).stringWhenJSON5 : JSON(pointer: kPtr).string else {
+                throw createTypeMismatchError(type: String.self, for: state.pointee.buildCodingPath(appending: additionalKey), value: JSON(pointer: kPtr))
+            }
+            if _fastPath(yyjson_is_bool(vPtr)) {
+                dict[keyStr] = unsafe_yyjson_get_bool(vPtr)
+            } else {
+                if let ak = additionalKey { state.pointee.pushKey(ak) }
+                defer { if additionalKey != nil { state.pointee.popPath() } }
+                let valJSON = JSON(pointer: vPtr)
+                try checkNotNull(valJSON, expectedType: Bool.self, additionalKey: _CodingKey(stringValue: keyStr))
+                throw createTypeMismatchError(type: Bool.self, for: state.pointee.buildCodingPath(appending: _CodingKey(stringValue: keyStr)), value: valJSON)
+            }
+        }
+        return dict
+    }
+
+    @inline(never)
+    private func unboxInt64ArrayDictionary(
+        from ptr: UnsafeMutablePointer<yyjson_val>?,
+        additionalKey: (some CodingKey)?
+    ) throws -> [String: [Int64]] {
+        guard yyjson_is_obj(ptr) else {
+            if yyjson_is_null(ptr) {
+                throw DecodingError.valueNotFound([String: [Int64]].self, .init(
+                    codingPath: state.pointee.buildCodingPath(appending: additionalKey),
+                    debugDescription: "Cannot get keyed decoding container -- found null value instead"
+                ))
+            }
+            throw createTypeMismatchError(type: [String: [Int64]].self, for: state.pointee.buildCodingPath(appending: additionalKey), value: JSON(pointer: ptr))
+        }
+        let count = yyjson_obj_size(ptr)
+        if count == 0 { return [:] }
+        var dict = Dictionary<String, [Int64]>(minimumCapacity: count)
+        let json5 = state.pointee.json5
+        var iter = yyjson_obj_iter()
+        yyjson_obj_iter_init(ptr, &iter)
+        while let kPtr = yyjson_obj_iter_next(&iter) {
+            let vPtr = yyjson_obj_iter_get_val(kPtr)
+            guard let keyStr = json5 ? JSON(pointer: kPtr).stringWhenJSON5 : JSON(pointer: kPtr).string else {
+                throw createTypeMismatchError(type: String.self, for: state.pointee.buildCodingPath(appending: additionalKey), value: JSON(pointer: kPtr))
+            }
+            dict[keyStr] = try unboxIntegerArray(from: vPtr, as: Int64.self, additionalKey: _CodingKey(stringValue: keyStr))
+        }
+        return dict
+    }
 
     @inline(__always)
     private func unboxDoubleArray(

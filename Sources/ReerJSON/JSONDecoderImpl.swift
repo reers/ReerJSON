@@ -1294,7 +1294,7 @@ private struct _JSONDecoder: Decoder {
                 for: state.pointee.buildCodingPath(appending: additionalKey),
                 value: value
             )
-        #if !os(Linux)
+        #if canImport(Darwin)
         case .formatted(let formatter):
             let string = try unboxString(from: value, additionalKey: additionalKey)
             guard let date = formatter.date(from: string) else {

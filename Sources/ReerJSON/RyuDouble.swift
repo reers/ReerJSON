@@ -12,6 +12,8 @@ import Darwin
 import Glibc
 #elseif canImport(Musl)
 import Musl
+#elseif canImport(CRT)
+import CRT
 #endif
 
 private let _ryuTwoDigits: StaticString =

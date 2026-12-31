@@ -2,7 +2,7 @@
 ## A faster version of JSONDecoder & JSONEncoder powered by [yyjson](https://github.com/ibireme/yyjson)
 
 ![Coverage: 88%](https://img.shields.io/static/v1?label=coverage&message=88%&color=brightgreen)
-[![SwiftPM compatible](https://img.shields.io/badge/SwiftPM-compatible%20%28iOS%29-brightgreen)](https://swift.org/package-manager/)
+[![SwiftPM compatible](https://img.shields.io/badge/SwiftPM-compatible-brightgreen)](https://swift.org/package-manager/)
 
 ReerJSON is a really fast JSON parser, and it's inspired by [ZippyJSON](https://github.com/michaeleisel/ZippyJSON) and [Ananda](https://github.com/nixzhu/Ananda).
 
@@ -39,15 +39,25 @@ ReerJSON is a really fast JSON parser, and it's inspired by [ZippyJSON](https://
 
 # Installation
 
-ReerJSON requires Swift 6.4 or newer while keeping the package's existing
-Apple platform deployment targets: macOS 12, iOS 15, tvOS 15, watchOS 9,
-Mac Catalyst 15, and visionOS 1.
+ReerJSON requires **Swift 6.4 or newer** and supports the following platforms.
+
+| Platform | Requirements |
+| --- | --- |
+| Apple | macOS 12+, iOS 15+, tvOS 15+, watchOS 9+, Mac Catalyst 15+, visionOS 1+ |
+| Linux | [Swift toolchain for Linux](https://www.swift.org/install/linux/) |
+| Windows | [Swift toolchain for Windows and Visual Studio C++ build tools](https://www.swift.org/install/windows/) |
 
 ## Swift Package Manager
 
 Add dependency in `Package.swift` or project `Package Dependencies`
 ```swift
 .package(url: "https://github.com/reers/ReerJSON.git", from: "1.2.2"),
+```
+
+Windows support was added after 1.2.2. Until the next release, use the `main` branch on Windows.
+
+```swift
+.package(url: "https://github.com/reers/ReerJSON.git", branch: "main"),
 ```
 
 Depend on `ReerJSON` in your target.
@@ -182,8 +192,7 @@ for try await event in dataChunks.decode(Event.self, mode: .jsonLines) {
 }
 ```
 
-`AsyncSequence` adapters are available on macOS 12, iOS 15, tvOS 15, watchOS 9,
-Mac Catalyst 15, and visionOS 1 when building with Swift 6.4 or newer.
+`AsyncSequence` adapters are available on all [supported platforms](#installation).
 
 ## JSONSerialization Alternative
 

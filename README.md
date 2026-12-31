@@ -237,6 +237,7 @@ Except for the items listed below, ReerJSON behaves exactly the same as Foundati
 |---------------------------|------------|---------------------------|
 | JSON5                     | ✅         | ✅                        |                       
 | assumesTopLevelDictionary | ✅         | ❌                        |
+| `.iso8601` with fractional seconds | Accepted by Swift Foundation 6.2+ | Accepted on Linux and Windows. On Apple platforms, use a custom strategy for fractional seconds. |
 | Infinity and NaN          | ±Infinity, ±NaN | ±Infinity, ±NaN, ±Inf and case-insensitive. See [details](https://github.com/reers/ReerJSON/blob/main/Tests/ReerJSONTests/JSONEncoderTests.swift#L1975) |
 
 ## Encoder

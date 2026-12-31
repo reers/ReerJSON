@@ -28,10 +28,6 @@
 import Foundation
 import yyjson
 
-#if !os(Linux)
-import JJLISO8601DateFormatter
-#endif
-
 /// Key sets for wide encoder objects, used to keep "last value wins"
 /// insertion O(1) instead of scanning the whole object like
 /// `yyjson_mut_obj_put` does. See `JSONEncoderImpl.putKey`.
@@ -411,7 +407,7 @@ class JSONEncoderImpl: Encoder {
             return try wrapFloat(1000.0 * date.timeIntervalSince1970, for: additionalKey)
         case .iso8601:
             return wrapString(_iso8601Formatter.string(from: date))
-        #if !os(Linux)
+        #if canImport(Darwin)
         case .formatted(let formatter):
             return wrapString(formatter.string(from: date))
         #endif

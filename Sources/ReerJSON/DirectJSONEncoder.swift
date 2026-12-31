@@ -1667,7 +1667,7 @@ private struct _DirectEncodingState {
             try encodeDouble(1000.0 * date.timeIntervalSince1970, additionalKey: additionalKey)
         case .iso8601:
             raw.writeISO8601Date(date)
-        #if !os(Linux)
+        #if canImport(Darwin)
         case .formatted(let formatter):
             raw.writeString(formatter.string(from: date))
         #endif

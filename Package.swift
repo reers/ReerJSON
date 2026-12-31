@@ -3,7 +3,7 @@
 
 import PackageDescription
 
-#if os(Linux)
+#if os(Linux) || os(Windows)
 let packageDependencies: [Package.Dependency] = [
     .package(
         url: "https://github.com/ibireme/yyjson.git",
@@ -23,7 +23,7 @@ let packageDependencies: [Package.Dependency] = [
 ]
 #endif
 
-#if os(Linux)
+#if os(Linux) || os(Windows)
 let targetDependencies: [Target.Dependency] = [
     .product(
         name: "yyjson",

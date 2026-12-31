@@ -11,7 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 import Foundation
-#if !os(Linux)
+#if canImport(JJLISO8601DateFormatter)
 import JJLISO8601DateFormatter
 #endif
 
@@ -158,7 +158,7 @@ extension Optional {
     }
 }
 
-#if os(Linux)
+#if !canImport(JJLISO8601DateFormatter)
 nonisolated(unsafe) let _iso8601Formatter: ISO8601DateFormatter = {
     let formatter = ISO8601DateFormatter()
     formatter.formatOptions = .withInternetDateTime

@@ -555,7 +555,7 @@ private struct _RawEncodeBuffer {
             writeString(_iso8601Formatter.string(from: date))
             return
         }
-        // Foundation's ISO8601DateFormatter truncates toward negative infinity (floor).
+        // Drop fractional seconds, including for dates before the Unix epoch.
         let totalSec = Int64(floor(secDouble))
         var days = totalSec / 86400
         var rem = totalSec &- days &* 86400

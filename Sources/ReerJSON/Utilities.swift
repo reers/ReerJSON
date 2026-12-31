@@ -165,11 +165,20 @@ nonisolated(unsafe) let _iso8601Formatter: JJLISO8601DateFormatter = {
     return formatter
 }()
 #else
-nonisolated(unsafe) let _iso8601Formatter: ISO8601DateFormatter = {
-    let formatter = ISO8601DateFormatter()
-    formatter.formatOptions = .withInternetDateTime
-    return formatter
-}()
+// Match Foundation's JSON date strategy without sharing a mutable formatter.
+struct _ISO8601Formatter: Sendable {
+    private let style = Date.ISO8601FormatStyle()
+
+    func date(from string: String) -> Date? {
+        try? style.parse(string)
+    }
+
+    func string(from date: Date) -> String {
+        style.format(date)
+    }
+}
+
+let _iso8601Formatter = _ISO8601Formatter()
 #endif
 
 

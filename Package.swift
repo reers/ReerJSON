@@ -3,46 +3,6 @@
 
 import PackageDescription
 
-#if os(Linux) || os(Windows)
-let packageDependencies: [Package.Dependency] = [
-    .package(
-        url: "https://github.com/ibireme/yyjson.git",
-        from: "0.13.0"
-    ),
-]
-#else
-let packageDependencies: [Package.Dependency] = [
-    .package(
-        url: "https://github.com/ibireme/yyjson.git",
-        from: "0.13.0"
-    ),
-    .package(
-        url: "https://github.com/michaeleisel/JJLISO8601DateFormatter.git",
-        from: "0.2.0"
-    ),
-]
-#endif
-
-#if os(Linux) || os(Windows)
-let targetDependencies: [Target.Dependency] = [
-    .product(
-        name: "yyjson",
-        package: "yyjson"
-    ),
-]
-#else
-let targetDependencies: [Target.Dependency] = [
-    .product(
-        name: "yyjson",
-        package: "yyjson"
-    ),
-    .product(
-        name: "JJLISO8601DateFormatter",
-        package: "JJLISO8601DateFormatter"
-    ),
-]
-#endif
-
 let package = Package(
     name: "ReerJSON",
     platforms: [
@@ -58,11 +18,21 @@ let package = Package(
             name: "ReerJSON",
             targets: ["ReerJSON"]),
     ],
-    dependencies: packageDependencies,
+    dependencies: [
+        .package(url: "https://github.com/ibireme/yyjson.git", from: "0.13.0"),
+        .package(url: "https://github.com/michaeleisel/JJLISO8601DateFormatter.git", from: "0.2.0"),
+    ],
     targets: [
         .target(
             name: "ReerJSON",
-            dependencies: targetDependencies
+            dependencies: [
+                .product(name: "yyjson", package: "yyjson"),
+                .product(
+                    name: "JJLISO8601DateFormatter",
+                    package: "JJLISO8601DateFormatter",
+                    condition: .when(platforms: [.macOS, .iOS, .tvOS, .watchOS, .macCatalyst, .visionOS])
+                ),
+            ]
         ),
         .testTarget(
             name: "ReerJSONTests",

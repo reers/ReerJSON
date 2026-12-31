@@ -14,6 +14,8 @@ import Darwin
 import Glibc
 #elseif canImport(Musl)
 import Musl
+#elseif canImport(CRT)
+import CRT
 #endif
 
 // MARK: - Internal Fallback Sentinel

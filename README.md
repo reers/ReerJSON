@@ -52,7 +52,7 @@ ReerJSON requires **Swift 6.4 or newer** and supports the following platforms.
 Add ReerJSON to `Package.swift` or your project's Package Dependencies. Windows support starts with 1.2.3.
 
 ```swift
-.package(url: "https://github.com/reers/ReerJSON.git", from: "1.2.3"),
+.package(url: "https://github.com/reers/ReerJSON.git", from: "1.2.4"),
 ```
 
 Depend on `ReerJSON` in your target.

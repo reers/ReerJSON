@@ -209,10 +209,13 @@ where Upstream.Element == Data {
         while true {
             if let item = pending.popFirst() { return item }
             if exhausted { return nil }
+            try Task.checkCancellation()
             let values: [JSONValue]
             if let chunk = try await source.next() {
                 values = try parser.parse(chunk)
             } else {
+                // AsyncStream may return nil when a suspended read is cancelled.
+                try Task.checkCancellation()
                 exhausted = true
                 values = try parser.finalize()
             }
@@ -234,6 +237,7 @@ where Upstream.Element == UInt8 {
         while true {
             if let item = pending.popFirst() { return item }
             if finalized { return nil }
+            try Task.checkCancellation()
             if exhausted {
                 // A short last read can contain both complete records and
                 // a deferred token. Flush it after the earlier records.
@@ -243,6 +247,7 @@ where Upstream.Element == UInt8 {
             }
             let chunk = try await chunkBuffer.readChunk { try await source.next() }
             exhausted = chunk.reachedEnd
+            if exhausted { try Task.checkCancellation() }
             let values = try chunkBuffer.withUnsafeBufferPointer(byteCount: chunk.byteCount) {
                 try parser.parse(bytes: $0)
             }

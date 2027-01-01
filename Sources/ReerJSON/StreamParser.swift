@@ -174,6 +174,7 @@ public struct JSONStreamParser: Sendable {
         var partial = PartialValue()
         var lastItemSize = 128
         var deferred: JSONValue?
+        var scannedCommentBytes = 0
 
         mutating func drain(
             _ bytes: UnsafeRawBufferPointer, offset: inout Int,
@@ -192,6 +193,21 @@ public struct JSONStreamParser: Sendable {
                 if isJSONWhitespace(byte) {
                     offset += 1
                     continue
+                }
+                if byte == UInt8(ascii: "/"), options.contains(.allowComments) {
+                    guard let end = try commentEnd(in: bytes, at: offset, options: options, finalizing: finalizing) else {
+                        break
+                    }
+                    offset = end
+                    continue
+                }
+                if options.contains(.allowExtendedWhitespace), byte >= 0x80 || byte == 0x0B || byte == 0x0C {
+                    let input = UnsafeRawBufferPointer(rebasing: bytes[offset...])
+                    guard let length = extendedWhitespaceLength(input) else { break }
+                    if length > 0 {
+                        offset += length
+                        continue
+                    }
                 }
                 if mode == .jsonArray {
                     switch arrayState {
@@ -270,6 +286,38 @@ public struct JSONStreamParser: Sendable {
                 if offset < bytes.count { throw JSONError.invalidJSON("Incomplete JSON value at end of stream") }
             }
             return items
+        }
+
+        // yyjson handles comments within a value. At record boundaries we
+        // must skip them ourselves, including around array punctuation.
+        private mutating func commentEnd(
+            in bytes: UnsafeRawBufferPointer, at start: Int, options: JSONReadOptions, finalizing: Bool
+        ) throws -> Int? {
+            guard start + 1 < bytes.count else { return nil }
+            // Keep the last two bytes in the search for a split */ or U+2028/2029.
+            var i = start + max(2, scannedCommentBytes - 2)
+            scannedCommentBytes = 0
+            switch bytes[start + 1] {
+            case UInt8(ascii: "*"):
+                while i + 1 < bytes.count {
+                    if bytes[i] == UInt8(ascii: "*"), bytes[i + 1] == UInt8(ascii: "/") { return i + 2 }
+                    i += 1
+                }
+            case UInt8(ascii: "/"):
+                while i < bytes.count {
+                    if bytes[i] == 0x0A || bytes[i] == 0x0D { return i + 1 }
+                    if bytes[i] == 0xE2, options.contains(.allowExtendedWhitespace), i + 2 < bytes.count,
+                       bytes[i + 1] == 0x80, bytes[i + 2] == 0xA8 || bytes[i + 2] == 0xA9 {
+                        return i + 3
+                    }
+                    i += 1
+                }
+                if finalizing { return bytes.count }
+            default:
+                throw JSONError.invalidJSON("Invalid comment in JSON stream")
+            }
+            scannedCommentBytes = bytes.count - start
+            return nil
         }
 
         // In array mode a candidate comma can be nested or quoted. The full
@@ -426,12 +474,69 @@ private struct PartialValue: Sendable {
                 }
                 yyjson_doc_free(doc)
             } else if length == input.count {
-                guard JSONError.needsInput(failure.code) else { throw JSONError(failure) }
+                guard JSONError.needsInput(failure.code) || Self.isSplitExtension(failure, in: input, flags: flags) else {
+                    throw JSONError(failure)
+                }
                 incompleteLength = length
                 return nil
             }
             length = min(input.count, length * 4)
         }
+    }
+
+    // yyjson reports some incomplete JSON5 tokens as syntax errors. Only
+    // defer an enabled extension when the exact suffix at the error can grow.
+    private static func isSplitExtension(
+        _ error: yyjson_read_err, in input: UnsafeRawBufferPointer, flags: yyjson_read_flag
+    ) -> Bool {
+        guard flags & ~standardFlags != 0, (0...input.count).contains(error.pos) else { return false }
+        let suffix = UnsafeRawBufferPointer(rebasing: input[error.pos...])
+        switch error.code {
+        case YYJSON_READ_ERROR_INVALID_COMMENT:
+            return flags & YYJSON_READ_ALLOW_COMMENTS != 0 && suffix.isEmpty
+        case YYJSON_READ_ERROR_INVALID_NUMBER where flags & YYJSON_READ_ALLOW_EXT_NUMBER != 0:
+            if suffix.elementsEqual(".".utf8) { return true }
+            let signed = suffix.first == UInt8(ascii: "-") || suffix.first == UInt8(ascii: "+")
+            let digits = suffix.dropFirst(signed ? 1 : 0)
+            return digits.elementsEqual("0x".utf8) || digits.elementsEqual("0X".utf8)
+        case YYJSON_READ_ERROR_INVALID_STRING where flags & YYJSON_READ_ALLOW_EXT_ESCAPE != 0:
+            guard suffix.starts(with: "\\x".utf8) else { return false }
+            return suffix.count == 2 || (suffix.count == 3 && Unicode.Scalar(suffix[2]).properties.isASCIIHexDigit)
+        case YYJSON_READ_ERROR_UNEXPECTED_CONTENT, YYJSON_READ_ERROR_UNEXPECTED_CHARACTER:
+            if flags & YYJSON_READ_ALLOW_COMMENTS != 0, suffix.elementsEqual("/".utf8) { return true }
+            return flags & YYJSON_READ_ALLOW_EXT_WHITESPACE != 0 && !suffix.isEmpty && extendedWhitespaceLength(suffix) == nil
+        default:
+            return false
+        }
+    }
+}
+
+// Extra whitespace accepted by yyjson's JSON5 mode. Zero means no match,
+// nil means a valid UTF-8 prefix that needs another chunk.
+private func extendedWhitespaceLength(_ input: UnsafeRawBufferPointer) -> Int? {
+    switch input[0] {
+    case 0x0B, 0x0C: return 1
+    case 0xC2:
+        guard input.count >= 2 else { return nil }
+        return input[1] == 0xA0 ? 2 : 0
+    case 0xE1, 0xE2, 0xE3, 0xEF:
+        guard input.count >= 2 else { return nil }
+        let last: UInt8
+        switch (input[0], input[1]) {
+        case (0xE1, 0x9A), (0xE3, 0x80): last = 0x80
+        case (0xE2, 0x81): last = 0x9F
+        case (0xEF, 0xBB): last = 0xBF
+        case (0xE2, 0x80):
+            guard input.count >= 3 else { return nil }
+            switch input[2] {
+            case 0x80...0x8A, 0xA8, 0xA9, 0xAF: return 3
+            default: return 0
+            }
+        default: return 0
+        }
+        guard input.count >= 3 else { return nil }
+        return input[2] == last ? 3 : 0
+    default: return 0
     }
 }
 

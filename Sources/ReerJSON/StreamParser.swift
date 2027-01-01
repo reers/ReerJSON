@@ -91,77 +91,75 @@ public struct JSONStreamParser: Sendable {
     /// Options for reading JSON.
     public let options: JSONReadOptions
 
-    private var buffer: Data
-    private var readOffset: Int
-    private var arrayState: ArrayParseState
-    private var lastItemSize: Int = 0
+    private var pending: [UInt8] = []
+    private var cursor = Cursor()
 
-    /// The number of bytes buffered but not yet consumed.
+    /// Input bytes awaiting emission, including any value deferred at a chunk boundary.
     public var pendingByteCount: Int {
-        buffer.count - readOffset
+        pending.count + (cursor.deferred == nil ? 0 : cursor.lastItemSize)
     }
 
     /// Creates a new stream parser.
-    ///
-    /// - Parameters:
-    ///   - mode: The stream format (`.jsonLines` or `.jsonArray`).
-    ///   - options: Options for reading JSON. The parser internally combines
-    ///     this with `YYJSON_READ_STOP_WHEN_DONE` for boundary detection.
     public init(mode: JSONStreamMode, options: JSONReadOptions = .default) {
         self.mode = mode
         self.options = options
-        self.buffer = Data()
-        self.readOffset = 0
-        self.arrayState = .expectOpenBracket
     }
-
-    // MARK: - Public Parse API
 
     /// Feeds data to the parser and returns all complete JSON values found.
     public mutating func parse(_ data: Data) throws -> [JSONValue] {
-        if !data.isEmpty { buffer.append(data) }
-        return try drainValues(finalizing: false)
+        try data.withUnsafeBytes { try parse($0) }
     }
 
     /// Feeds raw bytes to the parser and returns all complete JSON values found.
     public mutating func parse(bytes: UnsafeBufferPointer<UInt8>) throws -> [JSONValue] {
-        if let base = bytes.baseAddress, bytes.count > 0 {
-            buffer.append(base, count: bytes.count)
-        }
-        return try drainValues(finalizing: false)
+        try parse(UnsafeRawBufferPointer(bytes))
     }
 
     /// Feeds borrowed bytes to the parser and returns all complete JSON values found.
     public mutating func parse(bytes: Span<UInt8>) throws -> [JSONValue] {
-        if !bytes.isEmpty {
-            bytes.withUnsafeBufferPointer { source in
-                if let base = source.baseAddress {
-                    buffer.append(base, count: source.count)
-                }
-            }
-        }
-        return try drainValues(finalizing: false)
+        try bytes.withUnsafeBufferPointer { try parse(bytes: $0) }
     }
 
     /// Signals end-of-stream and returns any remaining JSON values.
-    ///
-    /// After calling this method, the parser is in a finished state.
-    /// Call ``reset()`` to reuse it.
+    /// Call `reset()` to reuse the parser.
     public mutating func finalize() throws -> [JSONValue] {
-        let results = try drainValues(finalizing: true)
-        try validateAtEndOfStream()
-        return results
+        try drainPending(finalizing: true)
     }
 
     /// Resets the parser to its initial state, discarding all buffered data.
     public mutating func reset() {
-        buffer.removeAll(keepingCapacity: true)
-        readOffset = 0
-        arrayState = .expectOpenBracket
-        lastItemSize = 0
+        pending.removeAll(keepingCapacity: pending.capacity <= 64 * 1024)
+        cursor = Cursor()
     }
 
-    // MARK: - Private Types
+    private mutating func parse(_ input: UnsafeRawBufferPointer) throws -> [JSONValue] {
+        guard !input.isEmpty else { return [] }
+        if !pending.isEmpty {
+            pending.append(contentsOf: input)
+            return try drainPending(finalizing: false)
+        }
+        // Complete records can be read directly from the caller's chunk.
+        // Only the unconsumed suffix must outlive this borrow.
+        var offset = 0
+        defer {
+            if offset < input.count { pending.append(contentsOf: input[offset...]) }
+        }
+        return try cursor.drain(input, offset: &offset, mode: mode, options: options, finalizing: false)
+    }
+
+    private mutating func drainPending(finalizing: Bool) throws -> [JSONValue] {
+        var offset = 0
+        defer {
+            if offset == pending.count {
+                pending.removeAll(keepingCapacity: pending.capacity <= 64 * 1024)
+            } else if offset > 0 {
+                pending.removeFirst(offset)
+            }
+        }
+        return try pending.withUnsafeBytes {
+            try cursor.drain($0, offset: &offset, mode: mode, options: options, finalizing: finalizing)
+        }
+    }
 
     private enum ArrayParseState: Sendable {
         case expectOpenBracket
@@ -171,214 +169,384 @@ public struct JSONStreamParser: Sendable {
         case done
     }
 
-    private mutating func drainValues(finalizing: Bool) throws -> [JSONValue] {
-        compactIfNeeded()
-        var items: [JSONValue] = []
-        switch mode {
-        case .jsonLines:
-            try drainJSONLines(finalizing: finalizing) { items.append($0) }
-        case .jsonArray:
-            try drainJSONArray(finalizing: finalizing) { items.append($0) }
-        }
-        return items
-    }
+    private struct Cursor: Sendable {
+        var arrayState = ArrayParseState.expectOpenBracket
+        var partial = PartialValue()
+        var lastItemSize = 128
+        var deferred: JSONValue?
+        var scannedCommentBytes = 0
 
-    // MARK: - Mode-specific drain
-
-    private mutating func drainJSONLines(
-        finalizing: Bool,
-        emit: (JSONValue) throws -> Void
-    ) throws {
-        while true {
-            skipWhitespace()
-            guard readOffset < buffer.count else { break }
-
-            guard let item = try parseOneItem(finalizing: finalizing) else { break }
-            try emit(item)
-        }
-    }
-
-    private mutating func drainJSONArray(
-        finalizing: Bool,
-        emit: (JSONValue) throws -> Void
-    ) throws {
-        loop: while true {
-            skipWhitespace()
-
-            switch arrayState {
-            case .expectOpenBracket:
-                guard readOffset < buffer.count else { break loop }
-                let byte = byteAtReadOffset()
-                guard byte == UInt8(ascii: "[") else {
-                    throw JSONError.invalidJSON("Expected '[' at start of JSON array stream")
+        mutating func drain(
+            _ bytes: UnsafeRawBufferPointer, offset: inout Int,
+            mode: JSONStreamMode, options: JSONReadOptions, finalizing: Bool
+        ) throws -> [JSONValue] {
+            var items: [JSONValue] = []
+            let flags = options.copyingFlags | YYJSON_READ_STOP_WHEN_DONE
+            if let deferred {
+                items.append(deferred)
+                self.deferred = nil
+                if mode == .jsonArray { arrayState = .expectCommaOrClose }
+            }
+            var nextBatch = 0
+            while offset < bytes.count {
+                let byte = bytes[offset]
+                if isJSONWhitespace(byte) {
+                    offset += 1
+                    continue
                 }
-                readOffset += 1
-                arrayState = .expectElementOrClose
-
-            case .expectElementOrClose:
-                skipWhitespace()
-                guard readOffset < buffer.count else { break loop }
-                let byte = byteAtReadOffset()
-                if byte == UInt8(ascii: "]") {
-                    readOffset += 1
-                    arrayState = .done
-                    break loop
-                }
-                guard let item = try parseOneItem(finalizing: finalizing) else { break loop }
-                try emit(item)
-                arrayState = .expectCommaOrClose
-
-            case .expectElementAfterComma:
-                skipWhitespace()
-                guard readOffset < buffer.count else { break loop }
-                let byte = byteAtReadOffset()
-                if byte == UInt8(ascii: "]") {
-                    guard allowsTrailingCommas else {
-                        throw JSONError.invalidJSON("Trailing comma is not allowed in JSON array stream")
+                if byte == UInt8(ascii: "/"), options.contains(.allowComments) {
+                    guard let end = try commentEnd(in: bytes, at: offset, options: options, finalizing: finalizing) else {
+                        break
                     }
-                    readOffset += 1
-                    arrayState = .done
-                    break loop
+                    offset = end
+                    continue
                 }
-                guard let item = try parseOneItem(finalizing: finalizing) else { break loop }
-                try emit(item)
-                arrayState = .expectCommaOrClose
-
-            case .expectCommaOrClose:
-                skipWhitespace()
-                guard readOffset < buffer.count else { break loop }
-                let byte = byteAtReadOffset()
-                if byte == UInt8(ascii: ",") {
-                    readOffset += 1
-                    arrayState = .expectElementAfterComma
-                } else if byte == UInt8(ascii: "]") {
-                    readOffset += 1
-                    arrayState = .done
-                    break loop
-                } else {
-                    let char = Unicode.Scalar(byte)
-                    throw JSONError.invalidJSON(
-                        "Expected ',' or ']' in JSON array, got '\(char)'"
-                    )
+                if options.contains(.allowExtendedWhitespace), byte >= 0x80 || byte == 0x0B || byte == 0x0C {
+                    let input = UnsafeRawBufferPointer(rebasing: bytes[offset...])
+                    guard let length = extendedWhitespaceLength(input) else { break }
+                    if length > 0 {
+                        offset += length
+                        continue
+                    }
+                }
+                if mode == .jsonArray {
+                    switch arrayState {
+                    case .expectOpenBracket:
+                        guard byte == UInt8(ascii: "[") else {
+                            throw JSONError.invalidJSON("Expected '[' at start of JSON array stream")
+                        }
+                        offset += 1
+                        arrayState = .expectElementOrClose
+                        continue
+                    case .expectElementOrClose, .expectElementAfterComma:
+                        if byte == UInt8(ascii: "]") {
+                            guard arrayState == .expectElementOrClose || options.contains(.allowTrailingCommas) else {
+                                throw JSONError.invalidJSON("Trailing comma is not allowed in JSON array stream")
+                            }
+                            offset += 1
+                            arrayState = .done
+                            continue
+                        }
+                    case .expectCommaOrClose:
+                        if byte == UInt8(ascii: ",") {
+                            arrayState = .expectElementAfterComma
+                        } else if byte == UInt8(ascii: "]") {
+                            arrayState = .done
+                        } else {
+                            throw JSONError.invalidJSON("Expected ',' or ']' in JSON array, got '\(Unicode.Scalar(byte))'")
+                        }
+                        offset += 1
+                        continue
+                    case .done:
+                        throw JSONError.invalidJSON("Unexpected content after JSON array stream")
+                    }
                 }
 
-            case .done:
-                break loop
-            }
-        }
+                // Batch dense streams only. Cap the data one escaped element
+                // keeps alive and try a failed range at most once per chunk.
+                let available = bytes.count - offset
+                if offset >= nextBatch, available >= 256, partial.isEmpty,
+                   lastItemSize <= 256 || available / 4 >= lastItemSize,
+                   flags & ~PartialValue.standardFlags == 0 {
+                    let limit = offset + min(available, 32 * 1024)
+                    let input = UnsafeRawBufferPointer(rebasing: bytes[offset..<limit])
+                    if let size = Self.batch(input, mode: mode, flags: flags, into: &items) {
+                        offset += size
+                        if mode == .jsonArray { arrayState = .expectCommaOrClose }
+                        continue
+                    }
+                    nextBatch = limit
+                }
 
-        if arrayState == .done {
-            try validateNoTrailingArrayContent()
-        }
-    }
-
-    // MARK: - Core Parse
-
-    /// Attempts to parse one JSON value starting at `readOffset`.
-    ///
-    /// Returns `nil` when more data is required to confidently advance:
-    /// either yyjson reported incomplete input, or the parsed value ends
-    /// exactly at the buffer end and we are not finalizing (which would be
-    /// ambiguous for unterminated numeric tokens).
-    private mutating func parseOneItem(finalizing: Bool) throws -> JSONValue? {
-        let available = buffer.count - readOffset
-        guard available > 0 else { return nil }
-
-        // yyjson_read_opts() in non-INSITU mode copies the whole input it is
-        // given, so handing it everything up to the buffer end would cost
-        // O(remaining bytes) per item and O(K²) for K buffered items. Parse a
-        // window sized from the previous item instead, and only widen it when
-        // the window cannot decide the value on its own. Once the window
-        // covers all available bytes the behavior is exactly that of a
-        // whole-buffer parse.
-        let startOffset = readOffset
-        var window = min(available, max(Self.minimumParseWindow, lastItemSize &* 2))
-        while true {
-            let isWholeBuffer = window == available
-            do {
-                let document = try parseWindow(at: startOffset, count: window)
+                let input = UnsafeRawBufferPointer(rebasing: bytes[offset...])
+                guard let document = try partial.read(input, flags: flags, window: max(96, lastItemSize * 2)) else {
+                    break
+                }
                 let consumed = document.bytesRead
-                if consumed < window || (isWholeBuffer && finalizing) {
-                    readOffset += consumed
-                    lastItemSize = consumed
-                    return JSONValue(document)
+                if consumed == input.count && !finalizing {
+                    // A numeric token can continue in the next chunk.
+                    // Other values keep their tree until the same boundary
+                    // is confirmed, preserving the public emission timing.
+                    if hasExplicitEnd(byte) {
+                        deferred = JSONValue(document)
+                        lastItemSize = consumed
+                        offset += consumed
+                    }
+                    break
                 }
-                // A number can continue across the end of this window.
-                if isWholeBuffer { return nil }
-            } catch let error as JSONError where isWholeBuffer && error.needsInput {
+                offset += consumed
+                lastItemSize = consumed
+                items.append(JSONValue(document))
+                if mode == .jsonArray { arrayState = .expectCommaOrClose }
+            }
+            if finalizing {
+                if mode == .jsonArray && arrayState != .done {
+                    throw JSONError.invalidJSON("Unexpected end of JSON array stream")
+                }
+                if offset < bytes.count { throw JSONError.invalidJSON("Incomplete JSON value at end of stream") }
+            }
+            return items
+        }
+
+        // yyjson handles comments within a value. At record boundaries we
+        // must skip them ourselves, including around array punctuation.
+        private mutating func commentEnd(
+            in bytes: UnsafeRawBufferPointer, at start: Int, options: JSONReadOptions, finalizing: Bool
+        ) throws -> Int? {
+            guard start + 1 < bytes.count else { return nil }
+            // Keep the last two bytes in the search for a split */ or U+2028/2029.
+            var i = start + max(2, scannedCommentBytes - 2)
+            scannedCommentBytes = 0
+            switch bytes[start + 1] {
+            case UInt8(ascii: "*"):
+                while i + 1 < bytes.count {
+                    if bytes[i] == UInt8(ascii: "*"), bytes[i + 1] == UInt8(ascii: "/") { return i + 2 }
+                    i += 1
+                }
+            case UInt8(ascii: "/"):
+                while i < bytes.count {
+                    if bytes[i] == 0x0A || bytes[i] == 0x0D { return i + 1 }
+                    if bytes[i] == 0xE2, options.contains(.allowExtendedWhitespace), i + 2 < bytes.count,
+                       bytes[i + 1] == 0x80, bytes[i + 2] == 0xA8 || bytes[i + 2] == 0xA9 {
+                        return i + 3
+                    }
+                    i += 1
+                }
+                if finalizing { return bytes.count }
+            default:
+                throw JSONError.invalidJSON("Invalid comment in JSON stream")
+            }
+            scannedCommentBytes = bytes.count - start
+            return nil
+        }
+
+        // In array mode a candidate comma can be nested or quoted. The full
+        // parse below must validate the slice before we advance past it.
+        private static func arrayEnd(_ bytes: UnsafeRawBufferPointer) -> Int {
+            var end = bytes.count - 1
+            let objects = bytes[0] == UInt8(ascii: "{")
+            while end > 0 {
+                let byte = bytes[end]
+                if byte == UInt8(ascii: "]") || byte == UInt8(ascii: ",") {
+                    if !objects || bytes[end - 1] == UInt8(ascii: "}") { break }
+                }
+                end -= 1
+            }
+            return end
+        }
+
+        // Replace only top-level newlines. A pre-existing top-level comma
+        // must never become valid just because we wrapped the input in [].
+        private static func linesEnd(_ bytes: UnsafeMutablePointer<UInt8>, count: Int) -> Int {
+            var depth = 0, end = 0, index = 0
+            while index < count {
+                switch bytes[index] {
+                case 0x22:
+                    index &+= 1
+                    while index < count, bytes[index] != 0x22 {
+                        if bytes[index] == 0x5C { index &+= 1 }
+                        index &+= 1
+                    }
+                case 0x7B, 0x5B: depth &+= 1
+                case 0x7D, 0x5D: depth &-= 1
+                case 0x2C where depth == 0: return end
+                case 0x0A where depth == 0:
+                    bytes[index] = 0x2C
+                    end = index
+                default: break
+                }
+                index &+= 1
+            }
+            return end
+        }
+
+        private static func batch(
+            _ input: UnsafeRawBufferPointer, mode: JSONStreamMode, flags: yyjson_read_flag,
+            into items: inout [JSONValue]
+        ) -> Int? {
+            // A large record rarely amortizes a separate scan for newlines.
+            if mode == .jsonLines, memchr(input.baseAddress!, 10, min(input.count, 512)) == nil { return nil }
+            let size = mode == .jsonArray ? arrayEnd(input) : input.count
+            guard size >= 128, let block = NSMutableData(length: size + 2 + Int(YYJSON_PADDING_SIZE)) else { return nil }
+            let base = block.mutableBytes
+            let bytes = base.assumingMemoryBound(to: UInt8.self)
+            bytes[0] = UInt8(ascii: "[")
+            base.advanced(by: 1).copyMemory(from: input.baseAddress!, byteCount: size)
+            let end = mode == .jsonArray ? size : linesEnd(bytes + 1, count: size)
+            guard end >= 128 else { return nil }
+            let length = end + 2
+            bytes[length - 1] = UInt8(ascii: "]")
+            let batchFlags = (flags & ~YYJSON_READ_STOP_WHEN_DONE) | YYJSON_READ_INSITU
+            guard let doc = yyjson_read_opts(base.assumingMemoryBound(to: CChar.self), length, batchFlags, nil, nil) else {
                 return nil
-            } catch where !isWholeBuffer {
-                // A partial token can fail even if a larger window is valid.
             }
-            window = min(available, window &* 2)
+            let array = JSONValue(JSONDocument(takingOwnershipOf: doc, backing: block)).array!
+            let count = items.count + array.count
+            if count > items.capacity { items.reserveCapacity(max(count, items.capacity * 2)) }
+            for value in array { items.append(value) }
+            return end
         }
     }
+}
 
-    private static let minimumParseWindow = 256
+// MARK: - Reading a partial value
 
-    private func parseWindow(at offset: Int, count: Int) throws -> JSONDocument {
-        try buffer.withUnsafeBytes { bytes in
-            let slice = UnsafeRawBufferPointer(rebasing: bytes[offset..<(offset + count)])
-            return try JSONDocument(bytes: slice, options: options.union(.stopWhenDone))
-        }
+/// yyjson's incremental state contains pointers into a fixed, mutable allocation.
+/// Grow geometrically, replaying the original bytes only when storage moves.
+/// The stream parser uses copy-on-write and JSONIncrementalReader holds its lock.
+private final class IncrementalStorage: @unchecked Sendable {
+    let capacity: Int
+    let storage: NSMutableData
+    private let state: OpaquePointer
+    private var copied = 0
+
+    init?(count: Int, flags: yyjson_read_flag) {
+        capacity = max(4096, count * 2)
+        guard let data = NSMutableData(length: capacity + Int(YYJSON_PADDING_SIZE)),
+              let state = yyjson_incr_new(
+                data.mutableBytes.assumingMemoryBound(to: CChar.self), capacity,
+                flags | YYJSON_READ_INSITU | YYJSON_READ_STOP_WHEN_DONE, nil
+              ) else { return nil }
+        self.storage = data
+        self.state = state
     }
 
-    // MARK: - Buffer Helpers
+    deinit { yyjson_incr_free(state) }
 
-    private var allowsTrailingCommas: Bool {
-        // `.json5` is a composite that already includes
-        // YYJSON_READ_ALLOW_TRAILING_COMMAS, but check both for clarity.
-        options.contains(.allowTrailingCommas) || options.contains(.json5)
+    func read(_ input: UnsafeRawBufferPointer, error: inout yyjson_read_err) -> JSONDocument.Handle? {
+        // NSMutableData is zero-filled. The not-yet-written suffix also serves
+        // as padding for yyjson when a token is split across two chunks.
+        storage.mutableBytes.advanced(by: copied).copyMemory(
+            from: input.baseAddress!.advanced(by: copied), byteCount: input.count - copied
+        )
+        copied = input.count
+        return yyjson_incr_read(state, copied, &error)
     }
+}
 
-    private mutating func skipWhitespace() {
-        buffer.withUnsafeBytes { rawBuffer in
-            guard let base = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
-                return
+private struct PartialValue: Sendable {
+    private var incompleteLength = 0
+    private var storage: IncrementalStorage?
+
+    var isEmpty: Bool { incompleteLength == 0 }
+
+    static let standardFlags = YYJSON_READ_STOP_WHEN_DONE | YYJSON_READ_NUMBER_AS_RAW | YYJSON_READ_BIGNUM_AS_RAW
+
+    mutating func read(
+        _ input: UnsafeRawBufferPointer, flags: yyjson_read_flag, window: Int
+    ) throws -> JSONDocument? {
+        let previous = incompleteLength
+        incompleteLength = 0
+        var failure = yyjson_read_err()
+        // Avoid setting up state for short records and one-off splits.
+        // A root number must still be readable immediately by feed().
+        if previous >= 256, input.count - previous <= previous / 2,
+           flags & ~Self.standardFlags == 0, hasExplicitEnd(input[0]) {
+            if input.count >= (storage?.capacity ?? 0) || !isKnownUniquelyReferenced(&storage) {
+                storage = IncrementalStorage(count: input.count, flags: flags)
             }
-            while readOffset < rawBuffer.count {
-                let byte = base.advanced(by: readOffset).pointee
-                guard byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D else { break }
-                readOffset += 1
+            if let current = storage {
+                if let doc = current.read(input, error: &failure) {
+                    storage = nil
+                    let consumed = yyjson_doc_get_read_size(doc)
+                    if flags & YYJSON_READ_STOP_WHEN_DONE != 0 || input[consumed...].allSatisfy(isJSONWhitespace) {
+                        return JSONDocument(takingOwnershipOf: doc, backing: current.storage)
+                    }
+                    yyjson_doc_free(doc)
+                } else if failure.code == YYJSON_READ_ERROR_MORE {
+                    incompleteLength = input.count
+                    return nil
+                }
+                // The incremental reader has stricter limits (e.g. long
+                // numbers). Let the ordinary reader decide errors and options.
             }
         }
-    }
+        storage = nil
 
-    @inline(__always)
-    private func byteAtReadOffset() -> UInt8 {
-        buffer.withUnsafeBytes { rawBuffer in
-            rawBuffer.baseAddress!
-                .advanced(by: readOffset)
-                .assumingMemoryBound(to: UInt8.self)
-                .pointee
-        }
-    }
-
-    private mutating func compactIfNeeded() {
-        guard readOffset > 0, readOffset > buffer.count / 2 else { return }
-        buffer.removeSubrange(buffer.startIndex ..< buffer.startIndex + readOffset)
-        readOffset = 0
-    }
-
-    private mutating func validateNoTrailingArrayContent() throws {
-        skipWhitespace()
-        guard readOffset < buffer.count else { return }
-        throw JSONError.invalidJSON("Unexpected content after JSON array stream")
-    }
-
-    private mutating func validateAtEndOfStream() throws {
-        skipWhitespace()
-        if readOffset < buffer.count {
-            if mode == .jsonArray {
-                throw JSONError.invalidJSON("Unexpected end of JSON array stream")
-            } else {
-                throw JSONError.invalidJSON("Incomplete JSON value at end of stream")
+        // Non-in-situ reads copy the entire window. Bound it for dense streams
+        // and start beyond the known incomplete prefix when resuming an item.
+        var length = min(input.count, max(window, previous * 2))
+        let start = UnsafeMutableRawPointer(mutating: input.baseAddress!).assumingMemoryBound(to: CChar.self)
+        while true {
+            if let doc = yyjson_read_opts(start, length, flags, nil, &failure) {
+                if length == input.count || yyjson_doc_get_read_size(doc) < length {
+                    return JSONDocument(takingOwnershipOf: doc)
+                }
+                yyjson_doc_free(doc)
+            } else if length == input.count {
+                guard JSONError.needsInput(failure.code) || Self.isSplitExtension(failure, in: input, flags: flags) else {
+                    throw JSONError(failure)
+                }
+                incompleteLength = length
+                return nil
             }
-        }
-        if mode == .jsonArray && arrayState != .done {
-            throw JSONError.invalidJSON("Unexpected end of JSON array stream")
+            length = min(input.count, length * 4)
         }
     }
+
+    // yyjson reports some incomplete JSON5 tokens as syntax errors. Only
+    // defer an enabled extension when the exact suffix at the error can grow.
+    private static func isSplitExtension(
+        _ error: yyjson_read_err, in input: UnsafeRawBufferPointer, flags: yyjson_read_flag
+    ) -> Bool {
+        guard flags & ~standardFlags != 0, (0...input.count).contains(error.pos) else { return false }
+        let suffix = UnsafeRawBufferPointer(rebasing: input[error.pos...])
+        switch error.code {
+        case YYJSON_READ_ERROR_INVALID_COMMENT:
+            return flags & YYJSON_READ_ALLOW_COMMENTS != 0 && suffix.isEmpty
+        case YYJSON_READ_ERROR_INVALID_NUMBER where flags & YYJSON_READ_ALLOW_EXT_NUMBER != 0:
+            if suffix.elementsEqual(".".utf8) { return true }
+            let signed = suffix.first == UInt8(ascii: "-") || suffix.first == UInt8(ascii: "+")
+            let digits = suffix.dropFirst(signed ? 1 : 0)
+            return digits.elementsEqual("0x".utf8) || digits.elementsEqual("0X".utf8)
+        case YYJSON_READ_ERROR_INVALID_STRING where flags & YYJSON_READ_ALLOW_EXT_ESCAPE != 0:
+            guard suffix.starts(with: "\\x".utf8) else { return false }
+            return suffix.count == 2 || (suffix.count == 3 && Unicode.Scalar(suffix[2]).properties.isASCIIHexDigit)
+        case YYJSON_READ_ERROR_UNEXPECTED_CONTENT, YYJSON_READ_ERROR_UNEXPECTED_CHARACTER:
+            if flags & YYJSON_READ_ALLOW_COMMENTS != 0, suffix.elementsEqual("/".utf8) { return true }
+            return flags & YYJSON_READ_ALLOW_EXT_WHITESPACE != 0 && !suffix.isEmpty && extendedWhitespaceLength(suffix) == nil
+        default:
+            return false
+        }
+    }
+}
+
+// Extra whitespace accepted by yyjson's JSON5 mode. Zero means no match,
+// nil means a valid UTF-8 prefix that needs another chunk.
+private func extendedWhitespaceLength(_ input: UnsafeRawBufferPointer) -> Int? {
+    switch input[0] {
+    case 0x0B, 0x0C: return 1
+    case 0xC2:
+        guard input.count >= 2 else { return nil }
+        return input[1] == 0xA0 ? 2 : 0
+    case 0xE1, 0xE2, 0xE3, 0xEF:
+        guard input.count >= 2 else { return nil }
+        let last: UInt8
+        switch (input[0], input[1]) {
+        case (0xE1, 0x9A), (0xE3, 0x80): last = 0x80
+        case (0xE2, 0x81): last = 0x9F
+        case (0xEF, 0xBB): last = 0xBF
+        case (0xE2, 0x80):
+            guard input.count >= 3 else { return nil }
+            switch input[2] {
+            case 0x80...0x8A, 0xA8, 0xA9, 0xAF: return 3
+            default: return 0
+            }
+        default: return 0
+        }
+        guard input.count >= 3 else { return nil }
+        return input[2] == last ? 3 : 0
+    default: return 0
+    }
+}
+
+private func hasExplicitEnd(_ byte: UInt8) -> Bool {
+    byte == UInt8(ascii: "{") || byte == UInt8(ascii: "[") || byte == UInt8(ascii: "\"")
+}
+
+@inline(__always)
+private func isJSONWhitespace(_ byte: UInt8) -> Bool {
+    byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
 }
 
 // MARK: - JSONIncrementalReader
@@ -397,9 +565,8 @@ public enum JSONIncrementalReadResult: ~Copyable {
 /// An incremental reader for a single large JSON document.
 ///
 /// Feed chunks of a single large JSON document with ``feed(_:)``.
-/// Data is accumulated internally. ``feed(_:)`` will attempt to parse the
-/// accumulated buffer after each chunk; ``finish()`` parses any remaining
-/// buffered data and finalizes the reader.
+/// The reader returns a document as soon as the input is complete.
+/// Call ``finish()`` to validate any remaining input at end of stream.
 ///
 /// ```swift
 /// let reader = try JSONIncrementalReader()
@@ -421,19 +588,17 @@ public enum JSONIncrementalReadResult: ~Copyable {
 /// - Note: This type is internally synchronized; `feed`, `finish`, and
 ///   property access are safe to call concurrently from multiple threads.
 ///
-/// - Important: Internally, ``feed(_:)`` attempts a fresh parse over the
-///   entire accumulated buffer on each call. For a document of total size
-///   `N` arriving as `K` chunks, the cost is `O(N · K)`. When `K` is small
-///   (e.g. a handful of large network chunks) this is effectively `O(N)`.
-///   If you expect a very large number of small chunks, consider buffering
-///   them yourself and constructing a single ``JSONDocument`` once you've
-///   received the entire document.
+/// Standard JSON containers and strings can resume across chunks. The
+/// reader keeps the original bytes for geometric buffer growth and for
+/// options such as JSON5 that require the regular yyjson reader.
 public final class JSONIncrementalReader: @unchecked Sendable {
 
     private let lock = LockedState<Void>()
     private var buffer: Data
     private let options: JSONReadOptions
     private var finished: Bool = false
+    private var partial = PartialValue()
+    private var contentStart = 0
 
     /// The total number of buffered input bytes.
     public var bufferedByteCount: Int {
@@ -467,20 +632,25 @@ public final class JSONIncrementalReader: @unchecked Sendable {
         guard !finished else {
             throw JSONError.invalidJSON("Incremental reader already finished")
         }
-        buffer.append(data)
-        guard !buffer.isEmpty else { return .needMoreData }
-        do {
-            return .ready(try complete())
-        } catch let error as JSONError where error.needsInput {
-            return .needMoreData
+        if data.isEmpty && !partial.isEmpty { return .needMoreData }
+        if buffer.isEmpty {
+            buffer = data
+        } else {
+            buffer.append(data)
         }
-    }
-
-    private func complete() throws -> JSONDocument {
-        let document = try JSONDocument(data: buffer, options: options)
+        let result: JSONDocument? = try buffer.withUnsafeBytes { bytes in
+            let flags = options.copyingFlags
+            if flags & ~PartialValue.standardFlags == 0 {
+                while contentStart < bytes.count && isJSONWhitespace(bytes[contentStart]) { contentStart += 1 }
+            }
+            guard contentStart < bytes.count else { return nil }
+            let input = UnsafeRawBufferPointer(rebasing: bytes[contentStart...])
+            return try partial.read(input, flags: flags, window: input.count)
+        }
+        guard let document = result else { return .needMoreData }
         finished = true
         buffer = Data()
-        return document
+        return .ready(document)
     }
 
     /// Signals end-of-stream and returns the completed document.
@@ -492,6 +662,10 @@ public final class JSONIncrementalReader: @unchecked Sendable {
         guard !finished else {
             throw JSONError.invalidJSON("Incremental reader already finished")
         }
-        return try complete()
+        let document = try JSONDocument(data: buffer, options: options)
+        partial = PartialValue()
+        finished = true
+        buffer = Data()
+        return document
     }
 }

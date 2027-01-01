@@ -24,9 +24,11 @@ public struct JSONDocument: ~Copyable, @unchecked Sendable {
         backing = nil
     }
 
-    init(bytes: UnsafeRawBufferPointer, options: JSONReadOptions) throws {
-        handle = try Self.parse(bytes, options)
-        backing = nil
+    // The streaming reader can transfer a completed yyjson tree directly.
+    // For in-situ reads, backing owns the exact buffer containing its strings.
+    init(takingOwnershipOf handle: Handle, backing: NSData? = nil) {
+        self.handle = handle
+        self.backing = backing
     }
 
     private static func parse(_ input: UnsafeRawBufferPointer, _ options: JSONReadOptions) throws -> Handle {

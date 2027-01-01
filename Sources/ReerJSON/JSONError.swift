@@ -42,8 +42,8 @@ public struct JSONError: Error, Sendable, Equatable, CustomStringConvertible {
     }
 
     // Stream boundaries are determined by the parser, never by matching error text.
-    var needsInput: Bool {
-        switch parserCode {
+    static func needsInput(_ code: yyjson_read_code) -> Bool {
+        switch code {
         case YYJSON_READ_ERROR_UNEXPECTED_END, YYJSON_READ_ERROR_EMPTY_CONTENT, YYJSON_READ_ERROR_MORE: true
         default: false
         }

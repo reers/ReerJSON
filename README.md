@@ -156,6 +156,16 @@ let secondValues = try parser.parse(secondChunk)
 let remainingValues = try parser.finalize()
 ```
 
+Small records can share a parse tree for a batch of up to 32 KiB of input.
+Keeping a `JSONValue` alive also retains its batch. For long-lived results,
+you can extract just the Swift values you need.
+
+For a single large document, `JSONIncrementalReader.feed(_:)` returns
+`.needMoreData` until it can produce a `.ready` document. Standard JSON
+containers and strings can resume across chunks. The reader keeps the original
+input to support buffer growth. Extensions such as JSON5 use the regular
+reader and can reparse the accumulated bytes on each call.
+
 Use `StreamingJSONLinesDecoder` or `StreamingJSONArrayDecoder` when each item
 should be decoded into a `Decodable` type as soon as it is complete:
 

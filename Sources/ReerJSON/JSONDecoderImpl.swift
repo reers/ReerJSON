@@ -358,6 +358,33 @@ enum JSONDecoderImpl {
         options: ReerJSONDecoder.Options,
         canReparseRaw: Bool
     ) throws -> T {
+        try withDecoderState(options: options, canReparseRaw: canReparseRaw) { state in
+            let decoder = _JSONDecoder(state: state, valuePtr: rootPtr)
+            return try decoder.unbox(JSON(pointer: rootPtr), as: type, additionalKey: _CodingKey?.none)
+        }
+    }
+
+    // Every record is a root with an empty coding path. Reuse the temporary
+    // path and iterator buffers across the batch, keeping the trees alive
+    // until all their borrowed pointers have been decoded.
+    static func decodeStream<T: Decodable>(
+        _ type: T.Type, from values: [JSONValue], options: ReerJSONDecoder.Options
+    ) throws -> [T] {
+        guard !values.isEmpty else { return [] }
+        defer { withExtendedLifetime(values) {} }
+        return try withDecoderState(options: options, canReparseRaw: false) { state in
+            try values.map { value in
+                let decoder = _JSONDecoder(state: state, valuePtr: value.node.pointer)
+                return try decoder.unbox(value.node, as: type, additionalKey: _CodingKey?.none)
+            }
+        }
+    }
+
+    @inline(__always)
+    private static func withDecoderState<R>(
+        options: ReerJSONDecoder.Options, canReparseRaw: Bool,
+        _ body: (UnsafeMutablePointer<_DecoderState>) throws -> R
+    ) rethrows -> R {
         var optionsCopy = options
         var overflowPath: [_PathStep] = []
         return try withUnsafePointer(to: &optionsCopy) { optionsPtr in
@@ -372,10 +399,7 @@ enum JSONDecoderImpl {
                             iterStack: iterBuf.baseAddress!
                         )
                         defer { state.deinitializeAll() }
-                        return try withUnsafeMutablePointer(to: &state) { statePtr in
-                            let decoder = _JSONDecoder(state: statePtr, valuePtr: rootPtr)
-                            return try decoder.unbox(JSON(pointer: rootPtr), as: type, additionalKey: _CodingKey?.none)
-                        }
+                        return try withUnsafeMutablePointer(to: &state, body)
                     }
                 }
             }
@@ -392,27 +416,9 @@ enum JSONDecoderImpl {
         configuration: T.DecodingConfiguration,
         canReparseRaw: Bool
     ) throws -> T {
-        var optionsCopy = options
-        var overflowPath: [_PathStep] = []
-        return try withUnsafePointer(to: &optionsCopy) { optionsPtr in
-            try withUnsafeMutablePointer(to: &overflowPath) { overflowPtr in
-                try withUnsafeTemporaryAllocation(of: _PathStep.self, capacity: _inlinePathCapacity) { pathBuf in
-                    try withUnsafeTemporaryAllocation(of: yyjson_obj_iter.self, capacity: _inlineIterCapacity) { iterBuf in
-                        var state = _DecoderState(
-                            optionsPtr: optionsPtr,
-                            canReparseRaw: canReparseRaw,
-                            inlinePath: pathBuf.baseAddress!,
-                            overflowPathPtr: overflowPtr,
-                            iterStack: iterBuf.baseAddress!
-                        )
-                        defer { state.deinitializeAll() }
-                        return try withUnsafeMutablePointer(to: &state) { statePtr in
-                            let decoder = _JSONDecoder(state: statePtr, valuePtr: rootPtr)
-                            return try type.init(from: decoder, configuration: configuration)
-                        }
-                    }
-                }
-            }
+        try withDecoderState(options: options, canReparseRaw: canReparseRaw) { state in
+            let decoder = _JSONDecoder(state: state, valuePtr: rootPtr)
+            return try type.init(from: decoder, configuration: configuration)
         }
     }
     #endif

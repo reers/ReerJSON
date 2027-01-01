@@ -68,18 +68,12 @@ public struct StreamingJSONLinesDecoder<T: Decodable & Sendable>: Sendable {
 
     /// Feeds data to the decoder and returns all decoded values.
     public mutating func parseBuffer(_ data: Data) throws -> [T] {
-        let values = try parser.parse(data)
-        return try values.map { value in
-            try ReerJSONDecoder.decodeParsedValue(type, from: value, options: decoderOptions)
-        }
+        try JSONDecoderImpl.decodeStream(type, from: parser.parse(data), options: decoderOptions)
     }
 
     /// Signals end-of-stream and returns any remaining decoded values.
     public mutating func finalize() throws -> [T] {
-        let values = try parser.finalize()
-        return try values.map { value in
-            try ReerJSONDecoder.decodeParsedValue(type, from: value, options: decoderOptions)
-        }
+        try JSONDecoderImpl.decodeStream(type, from: parser.finalize(), options: decoderOptions)
     }
 
     /// Resets the decoder to its initial state.
@@ -119,17 +113,11 @@ public struct StreamingJSONArrayDecoder<T: Decodable & Sendable>: Sendable {
     }
 
     public mutating func parseBuffer(_ data: Data) throws -> [T] {
-        let values = try parser.parse(data)
-        return try values.map { value in
-            try ReerJSONDecoder.decodeParsedValue(type, from: value, options: decoderOptions)
-        }
+        try JSONDecoderImpl.decodeStream(type, from: parser.parse(data), options: decoderOptions)
     }
 
     public mutating func finalize() throws -> [T] {
-        let values = try parser.finalize()
-        return try values.map { value in
-            try ReerJSONDecoder.decodeParsedValue(type, from: value, options: decoderOptions)
-        }
+        try JSONDecoderImpl.decodeStream(type, from: parser.finalize(), options: decoderOptions)
     }
 
     public mutating func reset() {
@@ -206,6 +194,63 @@ struct ByteChunkBuffer: Sendable {
     }
 }
 
+// The input iterator pulls and parses a whole chunk off the caller's actor.
+// The public iterator can then serve queued values on the caller's executor
+// without scheduling a round trip for every record.
+private struct DataStreamIterator<Upstream: AsyncIteratorProtocol, Item: Sendable>: AsyncIteratorProtocol
+where Upstream.Element == Data {
+    var source: Upstream
+    var parser: JSONStreamParser
+    let transform: ([JSONValue]) throws -> [Item]
+    var pending = PendingQueue<Item>()
+    var exhausted = false
+
+    mutating func next() async throws -> Item? {
+        while true {
+            if let item = pending.popFirst() { return item }
+            if exhausted { return nil }
+            let values: [JSONValue]
+            if let chunk = try await source.next() {
+                values = try parser.parse(chunk)
+            } else {
+                exhausted = true
+                values = try parser.finalize()
+            }
+            if !values.isEmpty { pending.replace(with: try transform(values)) }
+        }
+    }
+}
+
+private struct ByteStreamIterator<Upstream: AsyncIteratorProtocol>: AsyncIteratorProtocol
+where Upstream.Element == UInt8 {
+    var source: Upstream
+    var parser: JSONStreamParser
+    var chunkBuffer: ByteChunkBuffer
+    var pending = PendingQueue<JSONValue>()
+    var exhausted = false
+    var finalized = false
+
+    mutating func next() async throws -> JSONValue? {
+        while true {
+            if let item = pending.popFirst() { return item }
+            if finalized { return nil }
+            if exhausted {
+                // A short last read can contain both complete records and
+                // a deferred token. Flush it after the earlier records.
+                finalized = true
+                pending.replace(with: try parser.finalize())
+                continue
+            }
+            let chunk = try await chunkBuffer.readChunk { try await source.next() }
+            exhausted = chunk.reachedEnd
+            let values = try chunkBuffer.withUnsafeBufferPointer(byteCount: chunk.byteCount) {
+                try parser.parse(bytes: $0)
+            }
+            if !values.isEmpty { pending.replace(with: values) }
+        }
+    }
+}
+
 /// An `AsyncSequence` that yields ``JSONValue`` items from chunks of `Data`.
 public struct JSONValueStream<Source: AsyncSequence & Sendable>: AsyncSequence, Sendable
 where Source.Element == Data {
@@ -220,41 +265,24 @@ where Source.Element == Data {
     }
 
     public struct Iterator: AsyncIteratorProtocol {
-        var sourceIterator: Source.AsyncIterator
-        var parser: JSONStreamParser
-        var pending = PendingQueue<JSONValue>()
-        var sourceExhausted = false
+        private var input: DataStreamIterator<Source.AsyncIterator, JSONValue>
 
         init(source: Source.AsyncIterator, mode: JSONStreamMode, options: JSONReadOptions) {
-            self.sourceIterator = source
-            self.parser = JSONStreamParser(mode: mode, options: options)
+            input = DataStreamIterator(
+                source: source,
+                parser: JSONStreamParser(mode: mode, options: options),
+                transform: { $0 }
+            )
         }
 
         public mutating func next() async throws -> JSONValue? {
-            while true {
-                if let value = pending.popFirst() {
-                    return value
-                }
+            try await input.next()
+        }
 
-                if sourceExhausted {
-                    return nil
-                }
-
-                guard let chunk = try await sourceIterator.next() else {
-                    sourceExhausted = true
-                    let remaining = try parser.finalize()
-                    if !remaining.isEmpty {
-                        pending.replace(with: remaining)
-                        continue
-                    }
-                    return nil
-                }
-
-                let values = try parser.parse(chunk)
-                if !values.isEmpty {
-                    pending.replace(with: values)
-                }
-            }
+        @available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, visionOS 2.0, *)
+        public mutating func next(isolation actor: isolated (any Actor)?) async throws -> JSONValue? {
+            if let item = input.pending.popFirst() { return item }
+            return try await input.next(isolation: actor)
         }
     }
 }
@@ -278,62 +306,28 @@ where Source.Element == UInt8 {
     }
 
     public struct Iterator: AsyncIteratorProtocol {
-        var sourceIterator: Source.AsyncIterator
-        var parser: JSONStreamParser
-        var pending = PendingQueue<JSONValue>()
-        var sourceExhausted = false
-        var chunkBuffer: ByteChunkBuffer
+        private var input: ByteStreamIterator<Source.AsyncIterator>
 
         init(
             source: Source.AsyncIterator,
             mode: JSONStreamMode, options: JSONReadOptions,
             chunkSize: Int
         ) {
-            self.sourceIterator = source
-            self.parser = JSONStreamParser(mode: mode, options: options)
-            self.chunkBuffer = ByteChunkBuffer(capacity: chunkSize)
+            input = ByteStreamIterator(
+                source: source,
+                parser: JSONStreamParser(mode: mode, options: options),
+                chunkBuffer: ByteChunkBuffer(capacity: chunkSize)
+            )
         }
 
         public mutating func next() async throws -> JSONValue? {
-            while true {
-                if let value = pending.popFirst() {
-                    return value
-                }
-
-                if sourceExhausted {
-                    return nil
-                }
-
-                let byteCount = try await readChunk()
-                if byteCount > 0 {
-                    let values = try chunkBuffer.withUnsafeBufferPointer(byteCount: byteCount) {
-                        try parser.parse(bytes: $0)
-                    }
-                    if !values.isEmpty {
-                        pending.replace(with: values)
-                        continue
-                    }
-                }
-
-                if sourceExhausted {
-                    let remaining = try parser.finalize()
-                    if !remaining.isEmpty {
-                        pending.replace(with: remaining)
-                        continue
-                    }
-                    return nil
-                }
-            }
+            try await input.next()
         }
 
-        /// Reads up to `chunkSize` bytes into reusable storage before
-        /// passing the borrowed bytes directly to the parser.
-        private mutating func readChunk() async throws -> Int {
-            let chunk = try await chunkBuffer.readChunk {
-                try await sourceIterator.next()
-            }
-            sourceExhausted = chunk.reachedEnd
-            return chunk.byteCount
+        @available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, visionOS 2.0, *)
+        public mutating func next(isolation actor: isolated (any Actor)?) async throws -> JSONValue? {
+            if let item = input.pending.popFirst() { return item }
+            return try await input.next(isolation: actor)
         }
     }
 }
@@ -362,55 +356,28 @@ where Source.Element == Data {
     }
 
     public struct Iterator: AsyncIteratorProtocol {
-        var sourceIterator: Source.AsyncIterator
-        var parser: JSONStreamParser
-        var pending = PendingQueue<T>()
-        var sourceExhausted = false
-        let decoderOptions: ReerJSONDecoder.Options
-        let type: T.Type
+        private var input: DataStreamIterator<Source.AsyncIterator, T>
 
         init(
             source: Source.AsyncIterator,
             mode: JSONStreamMode, options: JSONReadOptions,
             decoderOptions: ReerJSONDecoder.Options, type: T.Type
         ) {
-            self.sourceIterator = source
-            self.parser = JSONStreamParser(mode: mode, options: options.codableStreamingOptions)
-            self.decoderOptions = decoderOptions
-            self.type = type
+            input = DataStreamIterator(
+                source: source,
+                parser: JSONStreamParser(mode: mode, options: options.codableStreamingOptions),
+                transform: { try JSONDecoderImpl.decodeStream(type, from: $0, options: decoderOptions) }
+            )
         }
 
         public mutating func next() async throws -> T? {
-            while true {
-                if let value = pending.popFirst() {
-                    return value
-                }
+            try await input.next()
+        }
 
-                if sourceExhausted {
-                    return nil
-                }
-
-                guard let chunk = try await sourceIterator.next() else {
-                    sourceExhausted = true
-                    let remaining = try parser.finalize()
-                    if !remaining.isEmpty {
-                        let decoded = try remaining.map { value in
-                            try ReerJSONDecoder.decodeParsedValue(type, from: value, options: decoderOptions)
-                        }
-                        pending.replace(with: decoded)
-                        continue
-                    }
-                    return nil
-                }
-
-                let values = try parser.parse(chunk)
-                if !values.isEmpty {
-                    let decoded = try values.map { value in
-                        try ReerJSONDecoder.decodeParsedValue(type, from: value, options: decoderOptions)
-                    }
-                    pending.replace(with: decoded)
-                }
-            }
+        @available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, visionOS 2.0, *)
+        public mutating func next(isolation actor: isolated (any Actor)?) async throws -> T? {
+            if let item = input.pending.popFirst() { return item }
+            return try await input.next(isolation: actor)
         }
     }
 }

@@ -829,3 +829,193 @@ final class AsyncStreamTests: XCTestCase {
         XCTAssertNil(queue.popFirst())
     }
 }
+
+// MARK: - Chunk boundaries, batched documents and incremental storage
+
+final class StreamBoundaryTests: XCTestCase {
+    func testBorrowedChunksAtEverySplit() throws {
+        let records = [
+            #"{"str":"} , \" \n [ \u0000 🥝", "nested":[1,{"x":true}]}"#,
+            String(repeating: " ", count: 3) + "[\n 1,\n 2,\n 3\n]",
+            #""a\\b\uD83D\uDE00""#, "null", "false", "1.23e-4",
+            #"{"key":"\#(String(repeating: "z", count: 280))"}"#
+        ]
+        let expected = try records.map { try JSONValue(string: $0).data() }
+        for mode in [JSONStreamMode.jsonLines, .jsonArray] {
+            let text = mode == .jsonLines ? records.joined(separator: "\r\n") + "\n" :
+                "[" + records.joined(separator: ",\n") + "]"
+            let bytes = Array(text.utf8)
+            for split in 0...bytes.count {
+                var parser = JSONStreamParser(mode: mode)
+                var items = try bytes.prefix(split).withUnsafeBufferPointer { try parser.parse(bytes: $0) }
+                let suffix = bytes.dropFirst(split)
+                items += try parser.parse(bytes: suffix.span)
+                items += try parser.finalize()
+                XCTAssertEqual(try items.map { try $0.data() }, expected, "\(mode) split \(split)")
+                XCTAssertEqual(parser.pendingByteCount, 0)
+            }
+        }
+    }
+
+    func testBatchesRetainStringsAndOnlyAcceptValidSeparators() throws {
+        let row = #"{"name":"comma, curly } bracket ] \"\u0000结束","id":2}"#
+        let rows = Array(repeating: row, count: 2000)
+        for mode in [JSONStreamMode.jsonLines, .jsonArray] {
+            let array = mode == .jsonArray
+            let body = array ? "[" + rows.joined(separator: ",") : rows.joined(separator: "\n")
+            var parser = JSONStreamParser(mode: mode)
+            let items = try parser.parse(Data((body + (array ? "]" : "\n")).utf8))
+            parser.reset()
+            XCTAssertEqual(items.count, rows.count)
+            XCTAssertTrue(items.allSatisfy { $0["name"]?.string == "comma, curly } bracket ] \"\0结束" })
+            for suffix in array ? [",]", ",,0]", "] 2", ",{\"x\":}]"] : [",1\n", "\n[1\n2]\n", "\n\"a\nb\"\n"] {
+                parser.reset()
+                XCTAssertThrowsError(try parser.parse(Data((body + suffix).utf8)))
+            }
+        }
+    }
+
+    func testPartialParserCopiesResetAndDeferredValues() throws {
+        var parser = JSONStreamParser(mode: .jsonLines)
+        let prefix = #"{"name":""# + String(repeating: "a", count: 400)
+        _ = try parser.parse(Data(prefix.utf8))
+        _ = try parser.parse(Data("more".utf8))
+        var copy = parser
+        let first = try parser.parse(Data("A\"}\n".utf8))
+        XCTAssertEqual(first.first?["name"]?.string?.suffix(5), "moreA")
+        XCTAssertTrue(try copy.parse(Data("B\"}".utf8)).isEmpty)
+        XCTAssertEqual(copy.pendingByteCount, prefix.utf8.count + 7)
+        XCTAssertTrue(try copy.parse(Data()).isEmpty)
+        XCTAssertEqual(try copy.finalize().first?["name"]?.string?.suffix(5), "moreB")
+        _ = try parser.parse(Data(prefix.utf8))
+        _ = try parser.parse(Data("more".utf8))
+        parser.reset()
+        XCTAssertEqual(try parser.parse(Data("1\n".utf8)).first?.int64, 1)
+        XCTAssertEqual(first.first?["name"]?.string?.suffix(5), "moreA")
+    }
+
+    func testIncrementalGrowthAndSplitEscapes() throws {
+        let text = #"{"name":"a\\b\u0000\n😀\uD83D\uDE00","number":-123.456e-7,"flags":[true,false,null]}"#
+        let data = Data(("[" + Array(repeating: text, count: 230).joined(separator: ",") + "]").utf8)
+        for options in [JSONReadOptions.default, .numberAsRaw] {
+            let expected = try JSONValue(data: data, options: options).data()
+            for size in [1, 17, 513, 4096] {
+                let reader = try JSONIncrementalReader(options: options)
+                var parser = JSONStreamParser(mode: .jsonLines, options: options)
+                for start in stride(from: 0, to: data.count, by: size) {
+                    let end = min(start + size, data.count)
+                    let chunk = data[start..<end]
+                    XCTAssertTrue(try parser.parse(chunk).isEmpty)
+                    switch try reader.feed(chunk) {
+                    case .ready(let document):
+                        XCTAssertEqual(end, data.count)
+                        let actual = try JSONValue(document).data()
+                        XCTAssertEqual(actual, expected)
+                        XCTAssertEqual(reader.bufferedByteCount, 0)
+                    case .needMoreData:
+                        XCTAssertLessThan(end, data.count)
+                        XCTAssertEqual(reader.bufferedByteCount, end)
+                    }
+                }
+                XCTAssertEqual(try parser.finalize().first?.data(), expected)
+            }
+        }
+    }
+
+    func testIncrementalTrailingContentAndExtensions() throws {
+        let prefix = #"{"key":""# + String(repeating: "x", count: 600)
+        for options in [JSONReadOptions.default, .stopWhenDone] {
+            let reader = try JSONIncrementalReader(options: options)
+            _ = try reader.feed(Data(prefix.utf8))
+            _ = try reader.feed(Data("z".utf8))
+            let tail = Data("\"} true".utf8)
+            if options.contains(.stopWhenDone) {
+                guard case .ready(let document) = try reader.feed(tail) else { return XCTFail("Missing root") }
+                let actual = JSONValue(document)
+                XCTAssertEqual(actual["key"]?.string?.count, 601)
+            } else {
+                do {
+                    _ = try reader.feed(tail)
+                    XCTFail("Accepted content after the root")
+                } catch is JSONError {}
+            }
+        }
+        var parser = JSONStreamParser(mode: .jsonArray, options: .json5)
+        _ = try parser.parse(Data(("[{text:'" + String(repeating: "a", count: 600)).utf8))
+        _ = try parser.parse(Data("b".utf8))
+        let values = try parser.parse(Data("',}, 0x10,]".utf8))
+        XCTAssertEqual(values.first?["text"]?.string?.count, 601)
+        XCTAssertEqual(values.last?.int64, 16)
+    }
+
+    func testBatchedDecodingUsesSeparateRootPathsAndRawNumbers() throws {
+        let row = #"{"amount":1234567890.123456789}"#
+        var decoder = StreamingJSONArrayDecoder(DecimalItem.self)
+        let prefix = "[" + String(repeating: row + ",", count: 256)
+        let items = try decoder.parseBuffer(Data(prefix.utf8))
+        XCTAssertEqual(items, Array(repeating: DecimalItem(amount: Decimal(string: "1234567890.123456789")!), count: 256))
+        XCTAssertThrowsError(try decoder.parseBuffer(Data((row + ",{}]").utf8))) { error in
+            guard case DecodingError.keyNotFound(let key, let context) = error else {
+                return XCTFail("Expected missing key, got \(error)")
+            }
+            XCTAssertEqual(key.stringValue, "amount")
+            XCTAssertTrue(context.codingPath.isEmpty)
+        }
+    }
+
+    func testReaderSkipsLeadingWhitespaceAndHandlesEmptyRetries() throws {
+        let reader = try JSONIncrementalReader(data: Data(" \n".utf8))
+        let prefix = String(repeating: "a", count: 500)
+        for chunk in [" ", "\"" + prefix, "b", ""] {
+            guard case .needMoreData = try reader.feed(Data(chunk.utf8)) else {
+                return XCTFail("Unterminated string")
+            }
+        }
+        XCTAssertEqual(reader.bufferedByteCount, 505)
+        guard case .ready(let document) = try reader.feed(Data("\" \r\n".utf8)) else {
+            return XCTFail("Expected a complete string")
+        }
+        let value = JSONValue(document)
+        XCTAssertEqual(value.string, prefix + "b")
+    }
+
+    @MainActor
+    func testQueuedAsyncValuesKeepOrderAcrossChunks() async throws {
+        let chunks = [Data("1\n2\n3".utf8), Data("\n4\n5\n6".utf8)]
+        func source() -> AsyncStream<Data> {
+            AsyncStream { continuation in
+                for chunk in chunks { continuation.yield(chunk) }
+                continuation.finish()
+            }
+        }
+        var values = [Int64]()
+        for try await value in source().jsonValues() {
+            values.append(try XCTUnwrap(value.int64))
+        }
+        XCTAssertEqual(values, [1, 2, 3, 4, 5, 6])
+        var numbers = [Int]()
+        for try await number in source().decode(Int.self) { numbers.append(number) }
+        XCTAssertEqual(numbers, [1, 2, 3, 4, 5, 6])
+    }
+
+    @MainActor
+    func testByteStreamFlushesShortLastRead() async throws {
+        func source(_ text: String) -> AsyncStream<UInt8> {
+            AsyncStream { continuation in
+                for byte in text.utf8 { continuation.yield(byte) }
+                continuation.finish()
+            }
+        }
+        for size in [1, 2, 5, 16] {
+            var numbers: [Int64] = []
+            for try await value in source("1\n2\n345").jsonValues(chunkSize: size) {
+                numbers.append(try XCTUnwrap(value.int64))
+            }
+            XCTAssertEqual(numbers, [1, 2, 345])
+        }
+        do {
+            for try await _ in source("[1,2").jsonValues(mode: .jsonArray, chunkSize: 16) {}
+            XCTFail("Missing closing bracket")
+        } catch is JSONError {}
+    }
+}

@@ -97,6 +97,11 @@ if let name = value["users"]?[0]?["name"]?.string {
 }
 ```
 
+A `JSONValue` retains its document, so a child or iterator remains usable after
+the root goes out of scope. Use `.int64` or `.uint64` for exact integer tokens.
+Out-of-range values return `nil`. The `.number` accessor converts to `Double`
+and may round large integers. Use `.string` for strings containing embedded NULs.
+
 For hot DOM traversal, use `JSONDocument` and borrow values from the document
 instead of creating escaping `JSONValue` wrappers for every child:
 
@@ -116,23 +121,19 @@ let userCount = try document.withRootValue { root in
 
 ## In-Place Parsing
 
-For maximum performance with large JSON files,
-use in-place parsing to avoid copying the input data:
+When you can give up the input buffer, parse it in place:
 
 ```swift
 var data = try Data(contentsOf: fileURL)
 let json = try JSONValue.parseInPlace(consuming: &data)
-// `data` is now consumed and should not be used
+// On success, data is empty.
 ```
 
-In-place parsing allows yyjson to parse directly within the input buffer,
-avoiding memory allocation for string storage.
-The `inout` parameter makes it clear that the data is consumed by this operation.
-
-> [!NOTE]
-> For most use cases, the standard `JSONValue(data:)` initializer is sufficient.
-> Use in-place parsing only when performance is critical
-> and you can accept the ownership semantics.
+The parser unescapes strings in writable storage. On Apple platforms, a
+uniquely owned buffer with enough space for padding can be reused. Shared
+storage or insufficient capacity may cause a copy. On Linux and Windows
+the parser uses a private writable copy to keep the string addresses stable.
+Discard the input after an error because parsing may already have changed it.
 
 ## Streaming
 
@@ -191,40 +192,42 @@ for try await event in dataChunks.decode(Event.self, mode: .jsonLines) {
 
 ## JSONSerialization Alternative
 
-Use `ReerJSONSerialization` with the same API as Foundation's `JSONSerialization`:
+Use `ReerJSONSerialization` for Foundation-compatible object graphs. It reads
+UTF-8 input and writes Swift and Foundation containers directly to UTF-8.
+Call `isValidJSONObject` for a standalone check. Writing already checks values
+as it visits them.
 
 ```swift
+import Foundation
 import ReerJSON
 
-let json = #"{"message": "Hello, World!"}"#
-let data = json.data(using: .utf8)!
-
-let object = try ReerJSONSerialization.jsonObject(with: data)
-if let dict = object as? [String: Any] {
-    print(dict["message"] as? String ?? "") // "Hello, World!"
-}
-```
-
-Configure output formatting with `WritingOptions`:
-
-```swift
-// Pretty printing with 2-space indent (useful for Xcode asset catalogs)
-let data = try ReerJSONSerialization.data(
-    withJSONObject: dict,
-    options: [.indentationTwoSpaces, .sortedKeys]
-)
-
-// ASCII-only output with trailing newline
-let data = try ReerJSONSerialization.data(
-    withJSONObject: dict,
-    options: [.escapeUnicode, .newlineAtEnd]
+let input = Data(#"{"message":"Hello","ids":[1,2]}"#.utf8)
+let object = try ReerJSONSerialization.jsonObject(with: input)
+let output = try ReerJSONSerialization.data(
+    withJSONObject: object,
+    options: [.sortedKeys, .indentationTwoSpaces, .newlineAtEnd]
 )
 ```
 
+- Reading returns Foundation containers. Use `.mutableContainers` for editable
+  arrays and dictionaries, `.mutableLeaves` for editable strings and
+  `.json5Allowed` for JSON5 input.
+- Use `.fragmentsAllowed` to read or write a top-level scalar.
+  `isValidJSONObject` checks only arrays and dictionaries. Object graphs
+  are limited to 512 nested containers. For deeper documents, use `JSONValue`.
+- Writing also accepts a `JSONValue`, `JSONObject` or `JSONArray` as the root.
+  Slashes are escaped by default. Use `.withoutEscapingSlashes` to keep them
+  literal or `.escapeUnicode` for ASCII output.
+- Non-finite numbers are rejected by default. `.infAndNaNAsNull` overrides
+  `.allowInfAndNaN`. Failures throw `JSONError`.
+
+To benchmark Codable, numeric arrays, object conversion and DOM sorting, run
+`REERJSON_BENCH=1 swift test -c release --filter SerializationPerformanceTests`.
+The benchmark reports median microseconds per operation across seven batches.
 
 # Differences
 
-Except for the items listed below, ReerJSON behaves exactly the same as Foundation—every capability, every thrown error, and every edge case is covered by a comprehensive test suite.
+The following tables cover the Codable APIs. The object serialization API has its own options and errors, described above.
 
 ## Decoder
 
@@ -248,9 +251,8 @@ Portions of this project incorporate code from the following source code or test
 
 * [swiftlang/swift-foundation](https://github.com/swiftlang/swift-foundation), licensed under the Apache License, Version 2.0.
 * [michaeleisel/ZippyJSON](https://github.com/michaeleisel/ZippyJSON), licensed under the MIT License.
-* [mattt/swift-yyjson](https://github.com/mattt/swift-yyjson), licensed under the MIT License. The `ReerJSONSerialization`, `Value`, `Configuration`, `Error`, and `Helpers` modules are adapted from this project.
 
-See the LICENSE file for the full text of both licenses.
+See [LICENSE](LICENSE) and [NOTICE.txt](NOTICE.txt) for license details and historical credits.
 
 # Acknowledgments
 
@@ -260,7 +262,6 @@ We would like to express our gratitude to the following projects and their contr
 * **[swiftlang/swift-foundation](https://github.com/swiftlang/swift-foundation)** - For implementation reference and comprehensive test suites that helped ensure compatibility.
 * **[michaeleisel/ZippyJSON](https://github.com/michaeleisel/ZippyJSON)** - For the innovative Swift JSON parsing approach and valuable test cases.
 * **[michaeleisel/JJLISO8601DateFormatter](https://github.com/michaeleisel/JJLISO8601DateFormatter)** - For the high-performance date formatting implementation.
-* **[mattt/swift-yyjson](https://github.com/mattt/swift-yyjson)** - For the `JSONSerialization` replacement and DOM-style `JSONValue`/`JSONDocument` APIs. The `ReerJSONSerialization`, `Value`, `Configuration`, `Error`, and `Helpers` source files and their tests are adapted from this project.
 * **[nixzhu/Ananda](https://github.com/nixzhu/Ananda)** - For the pioneering work in integrating yyjson with Swift and providing architectural inspiration.
 
 Special thanks to all the open-source contributors who made this project possible.

@@ -31,6 +31,27 @@ import XCTest
 
 @Suite("JSONEncoder")
 private struct JSONEncoderTests {
+    @Test func longReplacementInDoubleArray() throws {
+        let text = String(repeating: "x", count: 25_000)
+        let encoder = ReerJSONEncoder()
+        encoder.nonConformingFloatEncodingStrategy = .convertToString(
+            positiveInfinity: text, negativeInfinity: text, nan: text
+        )
+        let decoder = JSONDecoder()
+        decoder.nonConformingFloatDecodingStrategy = .convertFromString(
+            positiveInfinity: "INF", negativeInfinity: "-INF", nan: text
+        )
+        var values = Array(repeating: Double.greatestFiniteMagnitude, count: 1_001)
+        values[0] = .nan
+        values[900] = .infinity
+        values[1000] = -.infinity
+        let result = try decoder.decode([Double].self, from: encoder.encode(values))
+        #expect(result.count == values.count)
+        for (value, actual) in zip(values, result) {
+            #expect(value.isFinite ? value == actual : actual.isNaN)
+        }
+    }
+
     // MARK: - Encoding Top-Level Empty Types
     @Test func encodingTopLevelEmptyStruct() {
         let empty = EmptyStruct()
@@ -1114,6 +1135,33 @@ private struct JSONEncoderTests {
                 continue
             }
             #expect(object == parsed, sourceLocation: sourceLocation)
+        }
+    }
+
+    @Test func escapingAcrossBlockBoundaries() throws {
+        var strings = [String(repeating: "/\u{0}\"", count: 2048)]
+        for length in 0...64 {
+            let text = String(repeating: "a", count: length)
+            strings.append(text)
+            strings.append(text + "🌏")
+            strings.append(text + "//" + text + "\u{1f}\n/\\\"🌏" + text + "/")
+            // Exercise each possible first escape in overlapping loads.
+            for index in 0..<length {
+                let prefix = String(repeating: "a", count: index)
+                let suffix = String(repeating: "b", count: length - index - 1)
+                strings.append(prefix + "\"" + suffix)
+                strings.append(prefix + "/" + suffix)
+            }
+        }
+        let encoder = ReerJSONEncoder()
+        let reference = JSONEncoder()
+        for format: JSONEncoder.OutputFormatting in [[], .withoutEscapingSlashes] {
+            encoder.outputFormatting = format
+            reference.outputFormatting = format
+            let input = strings.map { [$0: $0] }
+            let actual = try encoder.encode(input)
+            let expected = try reference.encode(input)
+            #expect(actual == expected)
         }
     }
 

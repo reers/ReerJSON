@@ -30,6 +30,7 @@ private let _twoDigitTable: StaticString =
     "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
 
 private let _hexTable: StaticString = "0123456789abcdef"
+private let _upperHexTable: StaticString = "0123456789ABCDEF"
 
 private let _base64Table: StaticString =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -84,15 +85,17 @@ extension Dictionary: _DirectStringDictionaryEncodable where Key == String, Valu
 
 // MARK: - Contiguous Raw UTF-8 Buffer (NEON SIMD16 String Escaping + Zero-Copy Data Handoff)
 
-private struct _RawEncodeBuffer {
+struct _RawEncodeBuffer {
     var buffer: UnsafeMutablePointer<UInt8>
     var capacity: Int
     var count: Int = 0
     var ownsBuffer: Bool
     let escapeSlashes: Bool
+    let uppercaseEscapes: Bool
 
     @inline(__always)
-    init(stackBuffer: UnsafeMutablePointer<UInt8>, capacity: Int, escapeSlashes: Bool) {
+    init(stackBuffer: UnsafeMutablePointer<UInt8>, capacity: Int, escapeSlashes: Bool, uppercaseEscapes: Bool = false) {
+        self.uppercaseEscapes = uppercaseEscapes
         self.buffer = stackBuffer
         self.capacity = capacity
         self.ownsBuffer = false
@@ -361,18 +364,21 @@ private struct _RawEncodeBuffer {
     @inline(__always)
     mutating func writeString(_ string: String) {
         var copy = string
-        copy.withUTF8 { utf8 in
-            let len = utf8.count
-            ensureCapacity(len &+ 2)
-            var dstPos = count
-            buffer[dstPos] = 0x22 // '"'
-            dstPos &+= 1
-            if _fastPath(len > 0), let src = utf8.baseAddress {
-                dstPos = writeStringBytes(src: src, len: len, dstPos: dstPos, tailReserve: 1)
-            }
-            buffer[dstPos] = 0x22 // '"'
-            count = dstPos &+ 1
+        copy.withUTF8 { writeQuotedUTF8($0) }
+    }
+
+    @inline(__always)
+    mutating func writeQuotedUTF8(_ utf8: UnsafeBufferPointer<UInt8>) {
+        let len = utf8.count
+        ensureCapacity(len &+ 2)
+        var dstPos = count
+        buffer[dstPos] = 0x22 // '"'
+        dstPos &+= 1
+        if _fastPath(len > 0), let src = utf8.baseAddress {
+            dstPos = writeStringBytes(src: src, len: len, dstPos: dstPos, tailReserve: 1)
         }
+        buffer[dstPos] = 0x22 // '"'
+        count = dstPos &+ 1
     }
 
     /// Copies `src[0..<len]` into `buffer[dstPos...]` assuming at least `len + tailReserve` bytes
@@ -384,84 +390,61 @@ private struct _RawEncodeBuffer {
         dstPos startDst: Int,
         tailReserve: Int
     ) -> Int {
-        var i = 0
-        var dstPos = startDst
+        // When slashes are literal, the fourth comparison just repeats the
+        // quote check. Both modes can then use the same vector copy loop.
+        let extra: UInt8 = escapeSlashes ? 0x2F : 0x22
+        @inline(__always)
+        func needsEscape(_ v: SIMD16<UInt8>) -> Bool {
+            let mask = (v .< SIMD16(repeating: 32)) .| (v .== SIMD16(repeating: 34))
+                .| (v .== SIMD16(repeating: extra)) .| (v .== SIMD16(repeating: 92))
+            return any(mask)
+        }
 
-        if escapeSlashes {
-            if len >= 16 {
-                let vCtrl = SIMD16<UInt8>(repeating: 0x20)
-                let vQuote = SIMD16<UInt8>(repeating: 0x22)
-                let vSlash = SIMD16<UInt8>(repeating: 0x2F)
-                let vBackslash = SIMD16<UInt8>(repeating: 0x5C)
-                while i &+ 16 <= len {
-                    let v = UnsafeRawPointer(src.advanced(by: i)).loadUnaligned(as: SIMD16<UInt8>.self)
-                    let mask = (v .< vCtrl) .| (v .== vQuote) .| (v .== vSlash) .| (v .== vBackslash)
-                    if _fastPath(!any(mask)) {
-                        UnsafeMutableRawPointer(buffer.advanced(by: dstPos)).storeBytes(of: v, as: SIMD16<UInt8>.self)
-                        dstPos &+= 16
-                        i &+= 16
-                    } else {
-                        count = dstPos
-                        writeEscapedTailWithSlash(src: src, len: len, from: i)
-                        ensureCapacity(tailReserve)
-                        return count
-                    }
-                }
+        var i = 0
+        if len >= 16 {
+            // Align the last block to the end. Overlap is safe because all
+            // preceding bytes were copied verbatim and src is independent.
+            let last = len &- 16
+            while true {
+                let bytes = UnsafeRawPointer(src + i).loadUnaligned(as: SIMD16<UInt8>.self)
+                if _slowPath(needsEscape(bytes)) { break }
+                UnsafeMutableRawPointer(buffer + (startDst &+ i)).storeBytes(of: bytes, as: SIMD16<UInt8>.self)
+                if i == last { return startDst &+ len }
+                i = min(i &+ 16, last)
             }
-            let tbl = _escapeTableWithSlash
-            while i < len {
-                let b = src[i]
-                if _slowPath(tbl[Int(b)] != 0) {
-                    count = dstPos
-                    writeEscapedTailWithSlash(src: src, len: len, from: i)
-                    ensureCapacity(tailReserve)
-                    return count
-                }
-                buffer[dstPos] = b
-                dstPos &+= 1
-                i &+= 1
+        } else if len >= 8 {
+            // One vector covers two overlapping eight-byte slices in bounds.
+            let first = UnsafeRawPointer(src).loadUnaligned(as: SIMD8<UInt8>.self)
+            let last = UnsafeRawPointer(src + (len &- 8)).loadUnaligned(as: SIMD8<UInt8>.self)
+            if _fastPath(!needsEscape(SIMD16(lowHalf: first, highHalf: last))) {
+                let end = startDst &+ len
+                UnsafeMutableRawPointer(buffer + startDst).storeBytes(of: first, as: SIMD8<UInt8>.self)
+                UnsafeMutableRawPointer(buffer + (end &- 8)).storeBytes(of: last, as: SIMD8<UInt8>.self)
+                return end
             }
         } else {
-            if len >= 16 {
-                let vCtrl = SIMD16<UInt8>(repeating: 0x20)
-                let vQuote = SIMD16<UInt8>(repeating: 0x22)
-                let vBackslash = SIMD16<UInt8>(repeating: 0x5C)
-                while i &+ 16 <= len {
-                    let v = UnsafeRawPointer(src.advanced(by: i)).loadUnaligned(as: SIMD16<UInt8>.self)
-                    let mask = (v .< vCtrl) .| (v .== vQuote) .| (v .== vBackslash)
-                    if _fastPath(!any(mask)) {
-                        UnsafeMutableRawPointer(buffer.advanced(by: dstPos)).storeBytes(of: v, as: SIMD16<UInt8>.self)
-                        dstPos &+= 16
-                        i &+= 16
-                    } else {
-                        count = dstPos
-                        writeEscapedTailNoSlash(src: src, len: len, from: i)
-                        ensureCapacity(tailReserve)
-                        return count
-                    }
-                }
-            }
-            let tbl = _escapeTableNoSlash
+            let table = escapeSlashes ? _escapeTableWithSlash : _escapeTableNoSlash
             while i < len {
-                let b = src[i]
-                if _slowPath(tbl[Int(b)] != 0) {
-                    count = dstPos
-                    writeEscapedTailNoSlash(src: src, len: len, from: i)
-                    ensureCapacity(tailReserve)
-                    return count
-                }
-                buffer[dstPos] = b
-                dstPos &+= 1
+                let byte = src[i]
+                if _slowPath(table[Int(byte)] != 0) { break }
+                buffer[startDst &+ i] = byte
                 i &+= 1
             }
+            if i == len { return startDst &+ len }
         }
-        return dstPos
+
+        count = startDst &+ i
+        if escapeSlashes { writeEscapedTailWithSlash(src: src, len: len, from: i) }
+        else { writeEscapedTailNoSlash(src: src, len: len, from: i) }
+        ensureCapacity(tailReserve)
+        return count
     }
 
     @inline(never)
     private mutating func writeEscapedTailWithSlash(src: UnsafePointer<UInt8>, len: Int, from start: Int) {
         let tbl = _escapeTableWithSlash
-        // Pre-reserve 2x remaining bytes (covers '/', '"', '\\', '\n', '\r', '\t' without per-char capacity checks)
+        // Reserve two bytes per input byte. Only a six-byte control
+        // escape may require growing this reservation.
         ensureCapacity((len &- start) &* 2 &+ 6)
         var dstPos = count
         var i = start
@@ -470,9 +453,9 @@ private struct _RawEncodeBuffer {
             if tbl[Int(b)] == 0 {
                 buffer[dstPos] = b
                 dstPos &+= 1
-            } else if b == 0x2F { // '/' — overwhelmingly the most common escape (URLs)
+            } else if b >= 0x20 { // slash, backslash or quote
                 buffer[dstPos] = 0x5C
-                buffer[dstPos &+ 1] = 0x2F
+                buffer[dstPos &+ 1] = b
                 dstPos &+= 2
             } else {
                 count = dstPos
@@ -514,7 +497,7 @@ private struct _RawEncodeBuffer {
     }
 
     @inline(__always)
-    private mutating func writeEscapedByte(_ b: UInt8) {
+    mutating func writeEscapedByte(_ b: UInt8) {
         switch b {
         case 0x22: // '"'
             ensureCapacity(2); buffer[count] = 0x5C; buffer[count &+ 1] = 0x22; count &+= 2
@@ -536,7 +519,7 @@ private struct _RawEncodeBuffer {
             ensureCapacity(6)
             let p = buffer.advanced(by: count)
             p[0] = 0x5C; p[1] = 0x75; p[2] = 0x30; p[3] = 0x30
-            _hexTable.withUTF8Buffer { hex in
+            (uppercaseEscapes ? _upperHexTable : _hexTable).withUTF8Buffer { hex in
                 p[4] = hex[Int(b >> 4)]
                 p[5] = hex[Int(b & 0x0F)]
             }
@@ -1440,33 +1423,35 @@ private struct _DirectEncodingState {
             raw.count &+= 2
             return
         }
-        // Each finite Double is at most 25 bytes + 1 comma; reserve once for the whole array!
-        raw.ensureCapacity(n &* 26 &+ 2)
+        // Reserve 25 bytes per finite number plus a separator. Extra space
+        // keeps 32 bytes writable for Ryu even on the final iteration.
+        raw.ensureCapacity(n &* 26 &+ 8)
         raw.buffer[raw.count] = 0x5B // '['
         raw.count &+= 1
         try arr.withUnsafeBufferPointer { buf in
             guard let base = buf.baseAddress else { return }
             let d0 = base[0]
-            if _fastPath(!d0.isNaN && !d0.isInfinite) {
+            if _fastPath(d0.isFinite) {
                 raw.writeFiniteDoubleUnchecked(d0)
             } else {
                 try encodeNonConformingFloat(d0, additionalKey: additionalKey)
+                // A user-supplied replacement can consume the entire reservation.
+                raw.ensureCapacity((n &- 1) &* 26 &+ 8)
             }
             var i = 1
             while i < n {
                 raw.buffer[raw.count] = 0x2C // ','
                 raw.count &+= 1
                 let d = base[i]
-                if _fastPath(!d.isNaN && !d.isInfinite) {
+                if _fastPath(d.isFinite) {
                     raw.writeFiniteDoubleUnchecked(d)
                 } else {
                     try encodeNonConformingFloat(d, additionalKey: additionalKey)
-                    raw.ensureCapacity((n &- i) &* 26 &+ 2)
+                    raw.ensureCapacity((n &- i &- 1) &* 26 &+ 8)
                 }
                 i &+= 1
             }
         }
-        raw.ensureCapacity(1)
         raw.buffer[raw.count] = 0x5D // ']'
         raw.count &+= 1
     }

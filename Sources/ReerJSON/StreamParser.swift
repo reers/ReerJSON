@@ -171,30 +171,9 @@ public struct JSONStreamParser: Sendable {
         case done
     }
 
-    /// One parsed value's metadata.
-    private struct ParsedItem {
-        /// yyjson document owning the parsed value.
-        let document: DocumentRef
-    }
-
-    // MARK: - Drain entry points
-
     private mutating func drainValues(finalizing: Bool) throws -> [JSONValue] {
         compactIfNeeded()
-        let items = try drainItems(finalizing: finalizing)
-        var results: [JSONValue] = []
-        results.reserveCapacity(items.count)
-        for item in items {
-            guard let root = item.document.root else {
-                throw JSONError.invalidData("Document has no root value")
-            }
-            results.append(JSONValue(value: root, document: item.document))
-        }
-        return results
-    }
-
-    private mutating func drainItems(finalizing: Bool) throws -> [ParsedItem] {
-        var items: [ParsedItem] = []
+        var items: [JSONValue] = []
         switch mode {
         case .jsonLines:
             try drainJSONLines(finalizing: finalizing) { items.append($0) }
@@ -208,7 +187,7 @@ public struct JSONStreamParser: Sendable {
 
     private mutating func drainJSONLines(
         finalizing: Bool,
-        emit: (ParsedItem) throws -> Void
+        emit: (JSONValue) throws -> Void
     ) throws {
         while true {
             skipWhitespace()
@@ -221,7 +200,7 @@ public struct JSONStreamParser: Sendable {
 
     private mutating func drainJSONArray(
         finalizing: Bool,
-        emit: (ParsedItem) throws -> Void
+        emit: (JSONValue) throws -> Void
     ) throws {
         loop: while true {
             skipWhitespace()
@@ -301,7 +280,7 @@ public struct JSONStreamParser: Sendable {
     /// either yyjson reported incomplete input, or the parsed value ends
     /// exactly at the buffer end and we are not finalizing (which would be
     /// ambiguous for unterminated numeric tokens).
-    private mutating func parseOneItem(finalizing: Bool) throws -> ParsedItem? {
+    private mutating func parseOneItem(finalizing: Bool) throws -> JSONValue? {
         let available = buffer.count - readOffset
         guard available > 0 else { return nil }
 
@@ -316,52 +295,31 @@ public struct JSONStreamParser: Sendable {
         var window = min(available, max(Self.minimumParseWindow, lastItemSize &* 2))
         while true {
             let isWholeBuffer = window == available
-            let result: DocumentRef.StreamParseResult
             do {
-                result = try parseWindow(at: startOffset, count: window)
-            } catch where !isWholeBuffer {
-                window = min(available, window &* 2)
-                continue
-            }
-
-            switch result {
-            case .needMoreData:
-                guard isWholeBuffer else {
-                    window = min(available, window &* 2)
-                    continue
+                let document = try parseWindow(at: startOffset, count: window)
+                let consumed = document.bytesRead
+                if consumed < window || (isWholeBuffer && finalizing) {
+                    readOffset += consumed
+                    lastItemSize = consumed
+                    return JSONValue(document)
                 }
+                // A number can continue across the end of this window.
+                if isWholeBuffer { return nil }
+            } catch let error as JSONError where isWholeBuffer && error.needsInput {
                 return nil
-            case .success(let doc, let consumed):
-                // A value ending exactly at the window end may continue past it
-                // (e.g. "12" of "123"); only a whole-buffer parse can decide.
-                if consumed >= window && !isWholeBuffer {
-                    window = min(available, window &* 2)
-                    continue
-                }
-                let endOffset = startOffset + consumed
-
-                // Boundary safety:
-                // A successful parse that ends exactly at the buffer end may be a
-                // truncated numeric token (e.g. we have "12" so far but the source
-                // is actually "123"). yyjson cannot tell the difference. Defer the
-                // value until either more data arrives or the caller finalizes.
-                if !finalizing && endOffset >= buffer.count {
-                    return nil
-                }
-                readOffset = endOffset
-                lastItemSize = consumed
-                return ParsedItem(document: doc)
+            } catch where !isWholeBuffer {
+                // A partial token can fail even if a larger window is valid.
             }
+            window = min(available, window &* 2)
         }
     }
 
     private static let minimumParseWindow = 256
 
-    private func parseWindow(at offset: Int, count: Int) throws -> DocumentRef.StreamParseResult {
-        try buffer.withUnsafeBytes { rawBuffer in
-            guard let base = rawBuffer.baseAddress else { return .needMoreData }
-            let bytes = base.advanced(by: offset).assumingMemoryBound(to: UInt8.self)
-            return try DocumentRef.streamParse(bytes: bytes, count: count, options: options)
+    private func parseWindow(at offset: Int, count: Int) throws -> JSONDocument {
+        try buffer.withUnsafeBytes { bytes in
+            let slice = UnsafeRawBufferPointer(rebasing: bytes[offset..<(offset + count)])
+            return try JSONDocument(bytes: slice, options: options.union(.stopWhenDone))
         }
     }
 
@@ -473,13 +431,14 @@ public enum JSONIncrementalReadResult: ~Copyable {
 public final class JSONIncrementalReader: @unchecked Sendable {
 
     private let lock = LockedState<Void>()
-    private var parser: IncrementalParser
+    private var buffer: Data
+    private let options: JSONReadOptions
     private var finished: Bool = false
 
     /// The total number of buffered input bytes.
     public var bufferedByteCount: Int {
         lock.lock(); defer { lock.unlock() }
-        return parser.count
+        return buffer.count
     }
 
     /// Creates a new incremental reader.
@@ -491,7 +450,8 @@ public final class JSONIncrementalReader: @unchecked Sendable {
         data: Data = Data(),
         options: JSONReadOptions = .default
     ) throws {
-        self.parser = IncrementalParser(initialData: data, options: options)
+        buffer = data
+        self.options = options
     }
 
     /// Feeds more data and attempts to parse the accumulated buffer.
@@ -507,14 +467,20 @@ public final class JSONIncrementalReader: @unchecked Sendable {
         guard !finished else {
             throw JSONError.invalidJSON("Incremental reader already finished")
         }
-        parser.append(data)
-        switch try parser.read() {
-        case .success(let doc):
-            finished = true
-            return .ready(JSONDocument(_storage: doc))
-        case .needMoreData:
+        buffer.append(data)
+        guard !buffer.isEmpty else { return .needMoreData }
+        do {
+            return .ready(try complete())
+        } catch let error as JSONError where error.needsInput {
             return .needMoreData
         }
+    }
+
+    private func complete() throws -> JSONDocument {
+        let document = try JSONDocument(data: buffer, options: options)
+        finished = true
+        buffer = Data()
+        return document
     }
 
     /// Signals end-of-stream and returns the completed document.
@@ -526,12 +492,6 @@ public final class JSONIncrementalReader: @unchecked Sendable {
         guard !finished else {
             throw JSONError.invalidJSON("Incremental reader already finished")
         }
-        switch try parser.read() {
-        case .success(let doc):
-            finished = true
-            return JSONDocument(_storage: doc)
-        case .needMoreData:
-            throw JSONError.invalidJSON("Incomplete JSON value at end of stream")
-        }
+        return try complete()
     }
 }

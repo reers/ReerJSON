@@ -211,6 +211,15 @@ open class ReerJSONDecoder {
         }
     }
 
+    // Decoding can fall back to Foundation on parse failure. Keep this path
+    // independent of the DOM owner and its detailed JSONError construction.
+    @inline(__always)
+    private static func parse(_ data: Data, flags: yyjson_read_flag) -> UnsafeMutablePointer<yyjson_doc>? {
+        data.withUnsafeBytes { bytes in
+            yyjson_read(bytes.baseAddress?.assumingMemoryBound(to: CChar.self), bytes.count, flags)
+        }
+    }
+
     @inline(__always)
     private func decodeWithFlags<T: Decodable>(
         _ type: T.Type,
@@ -220,28 +229,13 @@ open class ReerJSONDecoder {
         flags: yyjson_read_flag,
         canReparseRaw: Bool
     ) throws -> T {
-        let doc = yyReadDocument(from: data, flags: flags)
-        guard let doc else {
+        guard let doc = Self.parse(data, flags: flags) else {
             return try decodeWithFoundationDecoder(type, from: data, options: options)
         }
         
-        defer {
-            yyjson_doc_free(doc)
-        }
-        
-        var pointer = yyjson_doc_get_root(doc)
-        if !path.isEmpty {
-            for key in path {
-                var k = key
-                pointer = k.withUTF8 { buf in
-                    if let base = buf.baseAddress {
-                        return yyjson_obj_getn(pointer, base, buf.count)
-                    }
-                    return yyjson_obj_getn(pointer, "", 0)
-                }
-            }
-        }
-        
+        defer { yyjson_doc_free(doc) }
+        let root = JSON(pointer: yyjson_doc_get_root(doc))
+        let pointer = root.descendant(path)?.pointer
         return try JSONDecoderImpl.decodeRoot(
             type,
             rootPtr: pointer,
@@ -260,19 +254,8 @@ open class ReerJSONDecoder {
         path: [String] = [],
         options: Options
     ) throws -> T {
-        var pointer = value.rawValue
-        if !path.isEmpty {
-            for key in path {
-                var k = key
-                pointer = k.withUTF8 { buf in
-                    if let base = buf.baseAddress {
-                        return yyjson_obj_getn(pointer, base, buf.count)
-                    }
-                    return yyjson_obj_getn(pointer, "", 0)
-                }
-            }
-        }
-
+        defer { withExtendedLifetime(value) {} }
+        let pointer = value.node.descendant(path)?.pointer
         return try JSONDecoderImpl.decodeRoot(
             type,
             rootPtr: pointer,
@@ -331,8 +314,7 @@ open class ReerJSONDecoder {
         flags: yyjson_read_flag,
         canReparseRaw: Bool
     ) throws -> T {
-        let doc = yyReadDocument(from: data, flags: flags)
-        guard let doc else {
+        guard let doc = Self.parse(data, flags: flags) else {
             if #available(macOS 14, iOS 17, tvOS 17, watchOS 10, visionOS 1, *) {
                 return try decodeWithFoundationDecoder(type, from: data, options: options, configuration: configuration)
             } else {
@@ -343,23 +325,9 @@ open class ReerJSONDecoder {
             }
         }
         
-        defer {
-            yyjson_doc_free(doc)
-        }
-        
-        var pointer = yyjson_doc_get_root(doc)
-        if !path.isEmpty {
-            for key in path {
-                var k = key
-                pointer = k.withUTF8 { buf in
-                    if let base = buf.baseAddress {
-                        return yyjson_obj_getn(pointer, base, buf.count)
-                    }
-                    return yyjson_obj_getn(pointer, "", 0)
-                }
-            }
-        }
-        
+        defer { yyjson_doc_free(doc) }
+        let root = JSON(pointer: yyjson_doc_get_root(doc))
+        let pointer = root.descendant(path)?.pointer
         return try JSONDecoderImpl.decodeRoot(
             type,
             rootPtr: pointer,
@@ -419,4 +387,15 @@ open class ReerJSONDecoder {
         return try decoder.decode(type, from: data, configuration: configuration)
     }
     #endif
+}
+
+private extension JSON {
+    func descendant(_ path: [String]) -> JSON? {
+        var current = self
+        for key in path {
+            guard let next = current.member(key) else { return nil }
+            current = next
+        }
+        return current
+    }
 }
